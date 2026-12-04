@@ -32,6 +32,16 @@ PUBLIC_PACKAGING = {
 PUBLIC_PROFILES = {"profiles/core-target-minimal.env"}
 PUBLIC_CONTRACTS = {"contracts/prime_16_layer_contract.json"}
 ALLOWED_TOP_LEVEL = {".github", "contracts", "docs", "lib", "mcp", "modules", "packaging", "profiles", "scripts", "tests"}
+LOCAL_GENERATED_PARTS = {
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "__pycache__",
+    "build",
+    "dist",
+    "env",
+    "venv",
+}
 PRIVATE_PATH_PARTS = {".venv", "env", "runtime", "storage", "work", "Plan", "Wissensdatenbank"}
 PRIVATE_NAME = re.compile(
     r"(?:" + "|".join(("chap" + "pie", "werk" + "statt", "local" + "-mother", "mother" + "-session", "workspace[_-]?reconcile")) + r")",
@@ -62,11 +72,24 @@ def _relative(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+def _is_local_generated_path(root: Path, path: Path) -> bool:
+    relative = _relative(root, path)
+    parts = Path(relative).parts
+    return any(
+        part in LOCAL_GENERATED_PARTS
+        or part == ".venv"
+        or part.startswith(".venv-")
+        or part.endswith(".egg-info")
+        for part in parts
+    )
+
+
 def _files(root: Path) -> list[Path]:
     return sorted(
         path
         for path in root.rglob("*")
         if ".git" not in path.relative_to(root).parts
+        and not _is_local_generated_path(root, path)
         and (path.is_file() or path.is_symlink())
     )
 

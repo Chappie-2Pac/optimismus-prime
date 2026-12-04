@@ -276,7 +276,7 @@ class W5S25MReproducibilityManifestTests(unittest.TestCase):
 
     def test_host_path_time_and_float_leaks_are_blocked(self) -> None:
         path = self._fresh_manifest()
-        path["runtime"]["platform_tag"] = "/home/tuxedo/runtime"
+        path["runtime"]["platform_tag"] = "/home/testuser/runtime"
         float_value = self._fresh_manifest()
         float_value["runtime"]["python_version"] = 3.10
 

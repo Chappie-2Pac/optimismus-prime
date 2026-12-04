@@ -4,13 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "optimismus-prime"
-version = "1.0.0"
+version = "1.0.1"
 description = "Deterministic, evidence-bound control-plane contracts for local AI agent execution"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
 test = ["pytest>=8,<9"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mcp*", "modules*"]
+exclude = ["tests*"]
+namespaces = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
