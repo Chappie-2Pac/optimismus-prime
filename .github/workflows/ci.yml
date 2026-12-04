@@ -32,5 +32,8 @@ jobs:
       - name: Install test dependency
         run: python -m pip install 'pytest>=8,<9'
 
+      - name: Run offline demo receipt
+        run: python scripts/demo.py
+
       - name: Run full verification suite
         run: python -m pytest -q

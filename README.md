@@ -90,6 +90,18 @@ The suite is self-contained: tests use temporary directories and SQLite
 databases and require no model server, credentials, privileged service, or
 external project checkout.
 
+### Offline demo
+
+To see the public proof path in one command, run:
+
+```bash
+python3 scripts/demo.py
+```
+
+It performs the public-tree audit and the complete 16-layer contract smoke
+path without a model server, credentials, network access, or writes to the
+control plane, then prints one JSON receipt.
+
 ## Repository map
 
 | Path | Responsibility |
