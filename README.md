@@ -43,6 +43,17 @@ flowchart TB
     C --> X[HOLD / BLOCK / RECOVERY_REQUIRED]
 ```
 
+![Optimismus Prime release verification](docs/assets/optimismus-verification-proof.svg)
+
+<sub>Real local proof from the public release checkout: all 16 layers are complete and the public tree audit is clean.</sub>
+
+### A 60-second engineering read
+
+- **Control plane:** SQLite CAS transitions, monotonic lease fencing, and replay-safe ownership.
+- **Execution:** explicit dispatch intents, bounded workers, fail-closed path and capability policy.
+- **Evidence:** source manifests, receipts, hashes, recovery markers, and independent verification.
+- **Release discipline:** public core is read-only/plan-only; runtime data and private planning stay out of Git.
+
 ## Core guarantees
 
 | Capability | Implementation |

@@ -13,6 +13,7 @@ import re
 ROOT_FILES = {".gitignore", "LICENSE", "README.md", "SECURITY.md", "conftest.py", "pyproject.toml"}
 PUBLIC_DOCS = {
     "docs/architecture.md",
+    "docs/assets/optimismus-verification-proof.svg",
     "docs/release-boundaries.md",
     "docs/security-model.md",
     "docs/state-machine.md",
