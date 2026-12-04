@@ -45,7 +45,7 @@ flowchart TB
 
 ![Optimismus Prime release verification](docs/assets/optimismus-verification-proof.svg)
 
-<sub>Real local proof from the public release checkout: all 16 layers are complete and the public tree audit is clean.</sub>
+<sub>Illustrative transcript based on a real local run from the public release checkout: all 16 layers are complete and the public tree audit is clean.</sub>
 
 ### A 60-second engineering read
 
