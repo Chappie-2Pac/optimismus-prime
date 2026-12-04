@@ -205,7 +205,7 @@ class W5S25OStatusPrecedenceTests(unittest.TestCase):
             self._report(TEST_BLOCKED, "MISSING"),
             "EVIDENCE_REMOVED",
         )
-        hostname_status["candidate"]["status"] = "198.51.100.7"
+        hostname_status["candidate"]["status"] = "10.0.0.7"
         hostname_status["input_digest"] = input_digest(hostname_status)
 
         bad_result = self._evaluate(self._case(baseline, bad_decision, "EVIDENCE_REMOVED"))
@@ -216,7 +216,7 @@ class W5S25OStatusPrecedenceTests(unittest.TestCase):
         self.assertEqual(flag_result["classification"], "INPUT_INVALID")
         self.assertEqual(flag_result["status"], TEST_BLOCKED)
         self.assertEqual(hostname_result["candidate_status"], "UNKNOWN")
-        self.assertNotIn("198.51.100.7", repr(hostname_result))
+        self.assertNotIn("10.0.0.7", repr(hostname_result))
 
     def test_event_state_and_kind_must_match_the_reports(self) -> None:
         baseline = self._report(LOCKED_TEST_PASS, "COMPLETE")

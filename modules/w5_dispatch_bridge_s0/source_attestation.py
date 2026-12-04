@@ -22,13 +22,24 @@ SOURCE_ATTESTATION_SCHEMA = "w5-w25-source-attestation.v1"
 SOURCE_CONTRACT = "w25-s0"
 CANONICALIZATION = "json-sortkeys-v1"
 SOURCE_ENTRIES = {
-    "modules/mother-control-plane/control_plane.py": "34ce9e3e38bf2f99e3156847987659f2f4266ba5c6c095484c1800b17369a67b",
+    "modules/mother-control-plane/control_plane.py": "ce15cb8664505dae33b8c48b7fcef3a358424a590708a75b9cdf03be8899ba53",
     "modules/mother-control-plane/fake_executor.py": "ec50a5a117b5c442b81dd359929344b1575ec357c687152c588531b1017bb4bd",
     "modules/mother-control-plane/fault_injection.py": "cbc42af2c8fd182b761b1427b296865ac29dd2f92883d4b9e4c70eccc196b312",
-    "modules/mother-control-plane/schema/001_w0_core.sql": "2cc7dce963c47e2d7d2c1ebbf0e2e50ac097ca0f244b276ac86c16a9ff9dbd51",
+    "modules/mother-control-plane/schema/001_w0_core.sql": "ede0d7c663eceb07de235e3fcf0019d4799af69e899d996d04af260d8be1ffd3",
 }
-SOURCE_CLOSURE_HASH = "c9106a92ad9d39b8a72ed906b6cb9c4ca8a0805cd318aa570b76f8c8a0a0488b"
+SOURCE_CLOSURE_HASH = "fff0dbfe0a0d669132d3daada1400d11b9258cf44355ac5a8a2b090d38dc784d"
 _ATTESTATION_KEYS = {"schema", "source_contract", "canonicalization", "entries", "source_closure_hash"}
+
+
+def _reject_symlink_components(path: Path, label: str) -> None:
+    """Reject symlinked roots, parents and leaves before resolving a path."""
+
+    absolute = path.absolute()
+    current = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current /= part
+        if current.is_symlink():
+            raise OSError(f"{label} contains a symlink: {current}")
 
 
 def source_attestation_template() -> dict[str, Any]:
@@ -76,16 +87,22 @@ def verify_source_attestation(value: Any, *, source_root: str | Path | None = No
     """Verify the pinned source contract against a local read-only tree."""
 
     attestation = _verify_shape(value)
-    root = Path(source_root) if source_root is not None else Path(__file__).resolve().parents[2]
+    root_input = Path(source_root) if source_root is not None else Path(__file__).resolve().parents[2]
     try:
-        root = root.resolve(strict=True)
+        _reject_symlink_components(root_input, "source root")
+        root = root_input.resolve(strict=True)
+        if not root.is_dir():
+            raise OSError("source root is not a directory")
     except OSError as exc:
         raise W5IncompatibleSource("SOURCE_ROOT_UNAVAILABLE") from exc
     for relative_path, expected_hash in SOURCE_ENTRIES.items():
         candidate = root / relative_path
         try:
+            _reject_symlink_components(candidate, f"source file {relative_path}")
             resolved = candidate.resolve(strict=True)
             resolved.relative_to(root)
+            if not resolved.is_file():
+                raise OSError("source entry is not a regular file")
             payload = resolved.read_bytes()
         except (OSError, ValueError) as exc:
             raise W5IncompatibleSource(f"SOURCE_FILE_UNAVAILABLE:{relative_path}") from exc

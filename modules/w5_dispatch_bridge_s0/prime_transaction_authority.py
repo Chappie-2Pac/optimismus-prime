@@ -263,7 +263,7 @@ AUTHORITY_ERROR_CODES = frozenset(
         "PRIME_TX_AUTHORITY_EFFECT_SCOPE_INVALID",
         "PRIME_TX_AUTHORITY_SUBJECT_BINDING_INVALID",
         "PRIME_TX_AUTHORITY_P0_DISABLED",
-        "PRIME_TX_AUTHORITY_PRIME_CONSUME_UNIMPLEMENTED",
+        "PRIME_TX_AUTHORITY_PRIME_CONSUME_DISABLED",
         "PRIME_TX_AUTHORITY_FENCE_INVALID",
         "PRIME_TX_AUTHORITY_PARTICIPANT_MISMATCH",
         "PRIME_TX_AUTHORITY_RECOVERY_UNOBSERVABLE",
@@ -728,7 +728,10 @@ def verify_authoritative_transaction_contract(value: Mapping[str, Any] | bytes |
     if effect_mode not in EFFECT_MODES:
         raise PrimeTransactionAuthorityError("PRIME_TX_AUTHORITY_SCHEMA_INVALID", "unsupported effect mode")
     if effect_mode == "PRIME_CONSUME":
-        raise PrimeTransactionAuthorityError("PRIME_TX_AUTHORITY_PRIME_CONSUME_UNIMPLEMENTED", "Prime consume is not implemented")
+        raise PrimeTransactionAuthorityError(
+            "PRIME_TX_AUTHORITY_PRIME_CONSUME_DISABLED",
+            "Prime consume is disabled by the read-only P0/P1 boundary",
+        )
     if operation == "project_queue" and effect_mode != "PRIME_PROJECTION":
         raise PrimeTransactionAuthorityError("PRIME_TX_AUTHORITY_EFFECT_SCOPE_INVALID", "project_queue requires PRIME_PROJECTION")
     subject = _validate_subject(contract["subject"])

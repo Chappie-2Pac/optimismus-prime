@@ -29,6 +29,11 @@ SCHEMA_PATH = Path(__file__).resolve().parent / "schema" / "001_w0_core.sql"
 FIXED_NOW = "2026-01-01T00:00:00Z"
 FIXED_EPOCH = 1767225600
 
+REQUIRED_SCHEMA_COLUMNS = {
+    "events": frozenset({"event_id", "event_no", "run_id", "entity_type", "entity_id", "event_type", "from_state", "to_state", "payload_json", "created_at", "previous_event_hash", "event_hash"}),
+    "transactions": frozenset({"transaction_id", "run_id", "operation_key", "idempotency_key", "state", "payload_json", "transaction_hash", "created_at", "committed_at"}),
+}
+
 
 class ControlPlaneError(RuntimeError):
     """Base class for deterministic control-plane failures."""
@@ -103,7 +108,7 @@ RUN_TRANSITIONS = {
     "CREATED": {"PREFLIGHT"},
     "PREFLIGHT": {"READY", "RECOVERY_REQUIRED", "FAILED"},
     "READY": {"DISPATCHING", "PAUSED", "BLOCKED", "FAILED"},
-    "DISPATCHING": {"RUNNING", "RECOVERY_REQUIRED", "PAUSED", "FAILED"},
+    "DISPATCHING": {"RUNNING", "RECOVERY_REQUIRED", "PAUSED", "FAILED", "BLOCKED"},
     "RUNNING": {"VERIFYING", "PAUSED", "BLOCKED", "RECOVERY_REQUIRED", "FAILED"},
     "VERIFYING": {"REVIEW_PENDING", "PAUSED", "BLOCKED", "RECOVERY_REQUIRED", "FAILED"},
     "REVIEW_PENDING": {"ADVANCING", "PAUSED", "BLOCKED"},
@@ -209,7 +214,47 @@ class ControlPlane:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA busy_timeout = 5000")
-        self.conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        try:
+            self.conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        except sqlite3.DatabaseError as exc:
+            self.conn.close()
+            raise ControlPlaneError(
+                "schema_migration_required: legacy or incompatible control-plane database; "
+                f"schema bootstrap failed: {exc}"
+            ) from exc
+        self._validate_schema()
+
+    def _validate_schema(self) -> None:
+        """Reject legacy databases before any state can be read or mutated.
+
+        ``CREATE TABLE IF NOT EXISTS`` deliberately does not migrate an older
+        SQLite file. Continuing in that situation would make the event chain
+        and transaction journal appear present while silently losing their
+        integrity fields. A future migration must be explicit and versioned;
+        this harness therefore fails closed with a stable diagnostic.
+        """
+
+        missing: list[str] = []
+        for table, required in REQUIRED_SCHEMA_COLUMNS.items():
+            rows = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+            present = {str(row[1]) for row in rows}
+            missing.extend(f"{table}.{column}" for column in sorted(required - present))
+        required_triggers = {
+            "events_immutable_update",
+            "events_immutable_delete",
+            "transactions_immutable_update_all",
+            "transactions_immutable_delete",
+        }
+        trigger_rows = self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger'"
+        ).fetchall()
+        present_triggers = {str(row[0]) for row in trigger_rows}
+        missing.extend(f"trigger.{name}" for name in sorted(required_triggers - present_triggers))
+        if missing:
+            raise ControlPlaneError(
+                "schema_migration_required: legacy or incomplete control-plane database; "
+                + ", ".join(missing)
+            )
 
     def close(self) -> None:
         self.conn.close()
@@ -417,6 +462,7 @@ class ControlPlane:
         *,
         status: str = "COMMITTED",
     ) -> dict[str, Any]:
+        self.verify_event_chain(run_id)
         self._assert_marker_commitments(run_id)
         self._assert_runtime_anchor(run_id)
         self._assert_terminal_state_seal(run_id)
@@ -509,6 +555,39 @@ class ControlPlane:
                     "payload": result,
                 }
                 marker_hash = canonical_hash(marker_payload)
+                transaction_id = f"txn-{canonical_hash({'run_id': run_id, 'operation_key': operation_key})}"
+                transaction_payload = {
+                    "run_id": run_id,
+                    "operation_key": operation_key,
+                    "commit_point": commit_point,
+                    "status": status,
+                    "marker_hash": marker_hash,
+                }
+                transaction_hash = canonical_hash({**transaction_payload, "state": "COMMITTED"})
+                transaction_time = self.clock.now()
+                transaction_values = (
+                    transaction_id,
+                    run_id,
+                    operation_key,
+                    f"txn-key:{run_id}:{operation_key}",
+                    "COMMITTED",
+                    _json(transaction_payload),
+                    transaction_hash,
+                    transaction_time,
+                    transaction_time,
+                )
+                existing_transaction = cur.execute(
+                    "SELECT transaction_id,run_id,operation_key,idempotency_key,state,payload_json,transaction_hash,created_at,committed_at "
+                    "FROM transactions WHERE transaction_id=? OR idempotency_key=?",
+                    (transaction_id, f"txn-key:{run_id}:{operation_key}"),
+                ).fetchone()
+                if existing_transaction is None:
+                    cur.execute(
+                        "INSERT INTO transactions(transaction_id,run_id,operation_key,idempotency_key,state,payload_json,transaction_hash,created_at,committed_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                        transaction_values,
+                    )
+                elif tuple(existing_transaction) != transaction_values:
+                    raise StateConflict(f"transaction idempotency/provenance conflict: {transaction_id}")
                 cur.execute(
                     "INSERT INTO commit_markers(run_id,commit_point,operation_key,status,marker_hash,payload_json,created_at) VALUES (?,?,?,?,?,?,?)",
                     (
@@ -551,8 +630,30 @@ class ControlPlane:
         payload: Mapping[str, Any] | None = None,
     ) -> str:
         event_id, event_no = self._next_event(cur)
+        payload_json = _json(dict(payload or {}))
+        created_at = self.clock.now()
+        previous = cur.execute(
+            "SELECT event_hash FROM events WHERE run_id=? ORDER BY event_no DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        previous_event_hash = None if previous is None else previous[0]
+        event_core = {
+            "schema": "prime-control-event.v1",
+            "event_id": event_id,
+            "event_no": event_no,
+            "run_id": run_id,
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "event_type": event_type,
+            "from_state": from_state,
+            "to_state": to_state,
+            "payload_json": payload_json,
+            "created_at": created_at,
+            "previous_event_hash": previous_event_hash,
+        }
+        event_hash = canonical_hash(event_core)
         cur.execute(
-            "INSERT INTO events(event_id,event_no,run_id,entity_type,entity_id,event_type,from_state,to_state,payload_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO events(event_id,event_no,run_id,entity_type,entity_id,event_type,from_state,to_state,payload_json,created_at,previous_event_hash,event_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 event_id,
                 event_no,
@@ -562,8 +663,10 @@ class ControlPlane:
                 event_type,
                 from_state,
                 to_state,
-                _json(dict(payload or {})),
-                self.clock.now(),
+                payload_json,
+                created_at,
+                previous_event_hash,
+                event_hash,
             ),
         )
         cur.execute(
@@ -891,8 +994,13 @@ class ControlPlane:
         run_id, card_id = str(spec["run_id"]), str(spec["card_id"])
         attempt_id = f"attempt-{card_id}-001"
         dispatch_id = f"dispatch-{attempt_id}"
-        dispatch_key = f"dispatch-key:{run_id}:{card_id}:001"
-        idempotency_key = f"idempotency:{run_id}:{card_id}:001"
+        # Keep the original deterministic fixture keys as the compatibility
+        # default, but let the real P0 adapter bind the complete tuple
+        # (run_id, plan_version, card_id, attempt) explicitly.  The tuple is
+        # persisted in SQLite's unique idempotency/dispatch-key indexes.
+        dispatch_key = str(spec.get("dispatch_key", f"dispatch-key:{run_id}:{card_id}:001"))
+        idempotency_key = str(spec.get("idempotency_key", f"idempotency:{run_id}:{card_id}:001"))
+        executor_kind = str(spec.get("executor_kind", "fake"))
 
         def mutation(cur: sqlite3.Cursor) -> Mapping[str, Any]:
             run = cur.execute("SELECT state,fencing_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -968,7 +1076,7 @@ class ControlPlane:
                         None,
                         0,
                         1,
-                        "fake",
+                        executor_kind,
                         0,
                         self.clock.now(),
                         self.clock.now(),
@@ -1171,7 +1279,10 @@ class ControlPlane:
                 (identity.pid, identity.starttime, identity.boot_id, identity.pidfd_ref, identity.cgroup_ref, self.clock.now(), self.clock.now(), dispatch_id),
             )
             self._transition_attempt(cur, run_id, attempt_id, "STARTING", "ATTEMPT_STARTING")
-            cur.execute("UPDATE attempts SET worker_id=?,started_at=? WHERE attempt_id=?", ("fake-executor", self.clock.now(), attempt_id))
+            cur.execute(
+                "UPDATE attempts SET worker_id=?,started_at=? WHERE attempt_id=?",
+                (str(spec.get("worker_id", "fake-executor")), self.clock.now(), attempt_id),
+            )
             return {"dispatch_id": dispatch_id, "identity": identity.as_dict()}
 
         self._phase(run_id, "C4", "executor-ack", mutation)
@@ -1830,6 +1941,8 @@ class ControlPlane:
     def recover(self, run_id: str, spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Replay the same idempotency keys after a simulated mother crash."""
 
+        self.verify_event_chain(run_id)
+
         if spec is None:
             row = self.conn.execute("SELECT input_spec_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None:
@@ -1846,6 +1959,9 @@ class ControlPlane:
         run = _row(self.conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone())
         if run is None:
             raise StateConflict(f"run missing: {run_id}")
+        project = _row(self.conn.execute("SELECT * FROM projects WHERE project_id=?", (run["project_id"],)).fetchone())
+        if project is None:
+            raise StateConflict(f"project missing for run: {run_id}")
         cards = [_row(row) for row in self.conn.execute("SELECT * FROM cards WHERE run_id=? ORDER BY card_id", (run_id,)).fetchall()]
         attempts = [_row(row) for row in self.conn.execute("SELECT * FROM attempts WHERE run_id=? ORDER BY attempt_no", (run_id,)).fetchall()]
         dispatches = [_row(row) for row in self.conn.execute("SELECT * FROM dispatches WHERE run_id=? ORDER BY dispatch_id", (run_id,)).fetchall()]
@@ -1854,12 +1970,14 @@ class ControlPlane:
         acceptance = [_row(row) for row in self.conn.execute("SELECT * FROM acceptance_txns WHERE run_id=? ORDER BY acceptance_txn_id", (run_id,)).fetchall()]
         markers = [_row(row) for row in self.conn.execute("SELECT * FROM commit_markers WHERE run_id=? ORDER BY commit_point", (run_id,)).fetchall()]
         events = [_row(row) for row in self.conn.execute("SELECT * FROM events WHERE run_id=? ORDER BY event_no", (run_id,)).fetchall()]
-        for item in cards + attempts + dispatches + receipts + reviews + acceptance + markers + events:
+        transactions = [_row(row) for row in self.conn.execute("SELECT * FROM transactions WHERE run_id=? ORDER BY transaction_id", (run_id,)).fetchall()]
+        for item in [run] + cards + attempts + dispatches + receipts + reviews + acceptance + markers + events + transactions:
             if item is not None:
                 for key in tuple(item):
                     if key.endswith("_json"):
                         item[key[:-5]] = _parse(item[key], None)
         return {
+            "projects": [project],
             "run": run,
             "cards": cards,
             "attempts": attempts,
@@ -1869,6 +1987,7 @@ class ControlPlane:
             "acceptance_txns": acceptance,
             "commit_markers": markers,
             "events": events,
+            "transactions": transactions,
             "next_card_intents": [_row(row) for row in self.conn.execute("SELECT * FROM next_card_intents WHERE run_id=?", (run_id,)).fetchall()],
             "counts": {
                 "runs": self.conn.execute("SELECT COUNT(*) FROM runs WHERE run_id=?", (run_id,)).fetchone()[0],
@@ -1877,11 +1996,44 @@ class ControlPlane:
                 "dispatches": len(dispatches),
                 "receipts": len(receipts),
                 "events": len(events),
+                "transactions": len(transactions),
             },
         }
 
     def integrity_check(self) -> str:
-        return str(self.conn.execute("PRAGMA integrity_check").fetchone()[0])
+        result = str(self.conn.execute("PRAGMA integrity_check").fetchone()[0])
+        if result != "ok":
+            return result
+        for row in self.conn.execute("SELECT DISTINCT run_id FROM events ORDER BY run_id").fetchall():
+            self.verify_event_chain(str(row[0]))
+        return result
+
+    def verify_event_chain(self, run_id: str) -> bool:
+        """Verify the append-only event hash chain before replay."""
+
+        previous: str | None = None
+        rows = self.conn.execute("SELECT * FROM events WHERE run_id=? ORDER BY event_no", (run_id,)).fetchall()
+        for row in rows:
+            if row["previous_event_hash"] != previous:
+                raise EvidenceError(f"event predecessor drift: {run_id}:{row['event_id']}")
+            core = {
+                "schema": "prime-control-event.v1",
+                "event_id": row["event_id"],
+                "event_no": row["event_no"],
+                "run_id": row["run_id"],
+                "entity_type": row["entity_type"],
+                "entity_id": row["entity_id"],
+                "event_type": row["event_type"],
+                "from_state": row["from_state"],
+                "to_state": row["to_state"],
+                "payload_json": row["payload_json"],
+                "created_at": row["created_at"],
+                "previous_event_hash": row["previous_event_hash"],
+            }
+            if row["event_hash"] != canonical_hash(core):
+                raise EvidenceError(f"event hash drift: {run_id}:{row['event_id']}")
+            previous = row["event_hash"]
+        return True
 
     def lease_snapshot(self, run_id: str) -> dict[str, Any]:
         row = self.conn.execute("SELECT lease_token,lease_owner_id,lease_expires_at,fencing_epoch FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -2068,6 +2220,62 @@ class ControlPlane:
         spec = _parse(row[0])
         self._p0_acceptance_gate(spec)
         raise P0Disabled("AcceptanceTxn is disabled in P0")
+
+    def quarantine_dispatch(self, run_id: str, dispatch_id: str, *, reason: str) -> dict[str, Any]:
+        """Fail closed after C3 when no trustworthy executor Ack arrives.
+
+        This operation deliberately does not retry or create a new dispatch.
+        It records the transient ``DISPATCH_UNCONFIRMED`` state in the event
+        stream and then seals the dispatch, attempt, card, and run as
+        blocked.  A later recovery operation must be explicit and fenced.
+        """
+
+        with self._transaction() as cur:
+            self._assert_runtime_anchor_cursor(cur, run_id)
+            dispatch = cur.execute(
+                "SELECT * FROM dispatches WHERE dispatch_id=? AND run_id=?",
+                (dispatch_id, run_id),
+            ).fetchone()
+            run = cur.execute("SELECT state FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if dispatch is None or run is None:
+                raise StateConflict(f"dispatch/run missing during quarantine: {dispatch_id}")
+            state = str(dispatch["state"])
+            if state == "SPAWN_REQUESTED":
+                self._transition_dispatch(cur, run_id, dispatch_id, "DISPATCH_UNCONFIRMED", "DISPATCH_UNCONFIRMED", {"reason": reason})
+                state = "DISPATCH_UNCONFIRMED"
+            if state == "DISPATCH_UNCONFIRMED":
+                self._transition_dispatch(cur, run_id, dispatch_id, "RECONCILING", "DISPATCH_RECONCILING", {"reason": reason})
+                state = "RECONCILING"
+            if state == "RECONCILING":
+                self._transition_dispatch(cur, run_id, dispatch_id, "BLOCKED", "DISPATCH_QUARANTINED", {"reason": reason})
+                state = "BLOCKED"
+            elif state != "BLOCKED":
+                raise StateConflict(f"cannot quarantine dispatch from {state}")
+
+            attempt_id = str(dispatch["attempt_id"])
+            attempt = cur.execute("SELECT state FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if attempt is not None:
+                attempt_state = str(attempt[0])
+                if attempt_state == "ADMITTED":
+                    self._transition_attempt(cur, run_id, attempt_id, "STARTING", "QUARANTINE_ATTEMPT_STARTING")
+                    attempt_state = "STARTING"
+                if attempt_state == "STARTING":
+                    self._transition_attempt(cur, run_id, attempt_id, "UNCERTAIN", "QUARANTINE_ATTEMPT_UNCERTAIN", payload={"reason": reason})
+                    attempt_state = "UNCERTAIN"
+                if attempt_state == "UNCERTAIN":
+                    self._transition_attempt(cur, run_id, attempt_id, "BLOCKED", "QUARANTINE_ATTEMPT_BLOCKED", payload={"reason": reason})
+            card = cur.execute("SELECT card_id,state FROM cards WHERE active_attempt_id=?", (attempt_id,)).fetchone()
+            if card is not None and str(card["state"]) == "CLAIMED":
+                self._transition_card(cur, run_id, str(card["card_id"]), "BLOCKED", "QUARANTINE_CARD_BLOCKED", {"reason": reason})
+            if str(run[0]) == "DISPATCHING":
+                self._transition_run(cur, run_id, "BLOCKED", "RUN_BLOCKED_DISPATCH_UNCONFIRMED", {"reason": reason})
+            self._set_runtime_anchor(cur, run_id)
+            return {
+                "status": "QUARANTINED",
+                "dispatch_id": dispatch_id,
+                "dispatch_state": state,
+                "reason": reason,
+            }
 
     def transition_for_test(self, entity_type: str, entity_id: str, to_state: str, run_id: str) -> None:
         """Expose the same fail-closed FSM for negative tests."""

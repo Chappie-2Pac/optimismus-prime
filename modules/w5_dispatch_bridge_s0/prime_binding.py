@@ -261,7 +261,11 @@ def _runtime_and_projection(cur: sqlite3.Cursor, run_id: str) -> tuple[dict[str,
     run = _row_dict(run_row, "control database.run")
     project_id = run.get("project_id")
     runtime = {
-        "run": run,
+        "projects": _parse_snapshot_rows(
+            _rows(cur, "SELECT * FROM projects WHERE project_id=? ORDER BY project_id", (project_id,), "projects"),
+            parse_json=True,
+        ),
+        "run": _parse_snapshot_rows([run], parse_json=True)[0],
         "cards": _parse_snapshot_rows(
             _rows(cur, "SELECT * FROM cards WHERE run_id=? ORDER BY card_id", (run_id,), "cards"),
             parse_json=True,
@@ -294,6 +298,10 @@ def _runtime_and_projection(cur: sqlite3.Cursor, run_id: str) -> tuple[dict[str,
             _rows(cur, "SELECT * FROM events WHERE run_id=? ORDER BY event_no", (run_id,), "events"),
             parse_json=True,
         ),
+        "transactions": _parse_snapshot_rows(
+            _rows(cur, "SELECT * FROM transactions WHERE run_id=? ORDER BY transaction_id", (run_id,), "transactions"),
+            parse_json=True,
+        ),
         "next_card_intents": _rows(
             cur,
             "SELECT * FROM next_card_intents WHERE run_id=?",
@@ -308,6 +316,7 @@ def _runtime_and_projection(cur: sqlite3.Cursor, run_id: str) -> tuple[dict[str,
         "dispatches": len(runtime["dispatches"]),
         "receipts": len(runtime["receipts"]),
         "events": len(runtime["events"]),
+        "transactions": len(runtime["transactions"]),
     }
 
     projection: dict[str, Any] = {}

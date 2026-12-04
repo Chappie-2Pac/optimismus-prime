@@ -290,7 +290,22 @@ CREATE TABLE IF NOT EXISTS events (
     from_state TEXT,
     to_state TEXT,
     payload_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    previous_event_hash TEXT,
+    event_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transactions (
+    transaction_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    operation_key TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('PREPARED','COMMITTED','ABORTED','RECOVERY_REQUIRED')),
+    payload_json TEXT NOT NULL,
+    transaction_hash TEXT,
+    created_at TEXT NOT NULL,
+    committed_at TEXT,
+    UNIQUE(run_id, operation_key)
 );
 
 CREATE TABLE IF NOT EXISTS commit_markers (
@@ -324,6 +339,7 @@ CREATE TABLE IF NOT EXISTS fault_observations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_run_no ON events(run_id, event_no);
+CREATE INDEX IF NOT EXISTS idx_transactions_run ON transactions(run_id, operation_key);
 CREATE INDEX IF NOT EXISTS idx_attempts_run ON attempts(run_id, state);
 CREATE INDEX IF NOT EXISTS idx_dispatches_run ON dispatches(run_id, state);
 CREATE INDEX IF NOT EXISTS idx_receipts_attempt ON receipts(attempt_id, created_at);
@@ -336,6 +352,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt_per_card
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_dispatch_per_run
     ON dispatches(run_id)
     WHERE state NOT IN ('CANCELLED','EXPIRED','FAILED','BLOCKED','COMPLETED');
+
+CREATE TRIGGER IF NOT EXISTS events_immutable_update
+BEFORE UPDATE ON events
+BEGIN
+    SELECT RAISE(ABORT, 'EVENT_IMMUTABLE');
+END;
+
+CREATE TRIGGER IF NOT EXISTS events_immutable_delete
+BEFORE DELETE ON events
+BEGIN
+    SELECT RAISE(ABORT, 'EVENT_IMMUTABLE');
+END;
+
+CREATE TRIGGER IF NOT EXISTS transactions_immutable_update
+BEFORE UPDATE OF transaction_id,run_id,operation_key,idempotency_key,payload_json,created_at ON transactions
+BEGIN
+    SELECT RAISE(ABORT, 'TRANSACTION_IDENTITY_IMMUTABLE');
+END;
+
+CREATE TRIGGER IF NOT EXISTS transactions_immutable_update_all
+BEFORE UPDATE ON transactions
+BEGIN
+    SELECT RAISE(ABORT, 'TRANSACTION_IMMUTABLE');
+END;
+
+CREATE TRIGGER IF NOT EXISTS transactions_immutable_delete
+BEFORE DELETE ON transactions
+BEGIN
+    SELECT RAISE(ABORT, 'TRANSACTION_IMMUTABLE');
+END;
 
 -- P0 is fail-closed at the database boundary as well as in Python.  A future
 -- W6 migration may flip meta.acceptance_enabled in a different schema.

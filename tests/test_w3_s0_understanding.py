@@ -13,6 +13,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from modules.understanding_s0 import UnderstandingRegistry
+from modules.understanding_s0.path_policy import mount_id_for_path
 from modules.understanding_s0.registry import ArtifactConflict, RegistryError
 
 
@@ -76,6 +77,38 @@ class W3S0UnderstandingHarnessTests(unittest.TestCase):
         self.assertEqual(self.source_before, self._source_fingerprint())
         self.assertTrue((self.output / "manifests" / f"{first.manifest.manifest_hash}.json").is_file())
         self.assertTrue((self.output / "events" / "scan-000001.json").is_file())
+        self.assertEqual(first.manifest.source_mount_id, self.profile.root_mount_id)
+        self.assertTrue(all(item.mount_id == first.manifest.source_mount_id for item in first.manifest.files))
+        self.assertTrue(all(len(item.realpath_hash) == 64 for item in first.manifest.files))
+
+    def test_registry_can_reload_and_revalidates_path_identity(self) -> None:
+        profile_before = self.registry.project("demo").to_dict()
+        source_before = self.registry.source("demo", "workspace").to_dict()
+        self.registry.close()
+        reloaded = UnderstandingRegistry.load_persisted(
+            self.output,
+            clock=lambda: "2026-11-15T12:00:00+00:00",
+            scan_id_factory=lambda: "scan-reloaded",
+        )
+        self.addCleanup(reloaded.close)
+        self.assertEqual(reloaded.project("demo").to_dict(), profile_before)
+        self.assertEqual(reloaded.source("demo", "workspace").to_dict(), source_before)
+        self.assertEqual(reloaded.scan("demo", "workspace").manifest.status, "COMPLETE")
+
+    def test_registry_reload_rejects_profile_tampering(self) -> None:
+        self.registry.close()
+        profile_path = self.output / "registry" / "projects" / "demo" / "v0002.json"
+        tampered = profile_path.read_text(encoding="utf-8").replace(
+            '"root_mount_id":', '"root_mount_id":999999999,"ignored":'
+        )
+        profile_path.write_text(tampered, encoding="utf-8")
+        with self.assertRaises(RegistryError):
+            UnderstandingRegistry.load_persisted(self.output)
+
+    def test_mount_identity_is_distinct_from_device_identity(self) -> None:
+        self.assertEqual(mount_id_for_path(self.project), self.profile.root_mount_id)
+        self.assertEqual(mount_id_for_path(self.project / "src"), self.profile.root_mount_id)
+        self.assertNotEqual(mount_id_for_path("/"), mount_id_for_path("/dev/shm"))
 
     def test_partial_scan_is_lower_bound_only_and_has_no_negative_claims(self) -> None:
         result = self.registry.scan("demo", "workspace", max_files=1)
@@ -120,6 +153,20 @@ class W3S0UnderstandingHarnessTests(unittest.TestCase):
 
         denied = {(item.relative_path, item.reason_code) for item in result.manifest.denied_entries}
         self.assertIn(("named-pipe", "SPECIAL_FILE_DENIED"), denied)
+        self.assertEqual(result.manifest.coverage.absence_claims, "forbidden")
+
+    def test_hardlinked_file_is_denied_before_content_read(self) -> None:
+        hardlink = self.project / "hardlinked-secret.txt"
+        try:
+            os.link(self.outside / "secret.txt", hardlink)
+        except OSError as exc:
+            self.skipTest(f"hard links unavailable in test filesystem: {exc}")
+
+        result = self.registry.scan("demo", "workspace")
+
+        denied = {(item.relative_path, item.reason_code) for item in result.manifest.denied_entries}
+        self.assertIn(("hardlinked-secret.txt", "HARDLINK_NOT_ALLOWED"), denied)
+        self.assertNotIn("hardlinked-secret.txt", {item.relative_path for item in result.manifest.files})
         self.assertEqual(result.manifest.coverage.absence_claims, "forbidden")
 
     def test_sensitive_material_is_denied_before_content_read(self) -> None:

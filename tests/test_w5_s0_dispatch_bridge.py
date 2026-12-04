@@ -29,6 +29,14 @@ from modules.w5_dispatch_bridge_s0 import (  # noqa: E402
     verify_dispatch_bridge_bundle_s1,
 )
 from modules.w5_dispatch_bridge_s0.mother_observation import build_mother_observation  # noqa: E402
+from modules.w5_dispatch_bridge_s0.models import W5EvidenceError  # noqa: E402
+from modules.w5_dispatch_bridge_s0.models import W5IncompatibleSource  # noqa: E402
+from modules.w5_dispatch_bridge_s0.source_attestation import verify_source_attestation  # noqa: E402
+from modules.w5_dispatch_bridge_s0.verifier import (  # noqa: E402
+    _identity_from_dispatch,
+    _raw_runtime_projection,
+    _verify_events,
+)
 
 
 AUTHORITY_ID = "w25-authority-fixture-001"
@@ -656,6 +664,61 @@ class W5S0DispatchBridgeTests(unittest.TestCase):
         _cp, bundle, authority = self.bundle()
         del bundle["worker_claim"]
         self.assertEqual("INVALID_EVIDENCE", verify_dispatch_bridge_bundle(bundle, authority=authority).status)
+
+    def test_event_history_accepts_global_sequence_offsets_and_checks_aliases(self) -> None:
+        _cp, bundle, _authority = self.bundle()
+        runtime = copy.deepcopy(bundle["runtime"])
+        dispatch = runtime["dispatches"][0]
+        attempt = runtime["attempts"][0]
+        run = runtime["run"]
+        identity = _identity_from_dispatch(dispatch)
+        previous_hash = None
+        for event in runtime["events"]:
+            event["event_no"] += 100
+            event["previous_event_hash"] = previous_hash
+            event_core = {
+                "schema": "prime-control-event.v1",
+                "event_id": event["event_id"],
+                "event_no": event["event_no"],
+                "run_id": event["run_id"],
+                "entity_type": event["entity_type"],
+                "entity_id": event["entity_id"],
+                "event_type": event["event_type"],
+                "from_state": event["from_state"],
+                "to_state": event["to_state"],
+                "payload_json": event["payload_json"],
+                "created_at": event["created_at"],
+                "previous_event_hash": event["previous_event_hash"],
+            }
+            event["event_hash"] = canonical_hash(event_core)
+            previous_hash = event["event_hash"]
+        event_info = _verify_events(
+            runtime,
+            run["run_id"],
+            dispatch["dispatch_id"],
+            attempt["attempt_id"],
+            identity,
+            dispatch_key=dispatch["dispatch_key"],
+            idempotency_key=dispatch["idempotency_key"],
+            owner_id=run["lease_owner_id"],
+            fencing_epoch=run["fencing_epoch"],
+        )
+        self.assertEqual(101, event_info["events"][101]["event_no"])
+
+        runtime["run"]["budget"]["tampered"] = True
+        with self.assertRaisesRegex(W5EvidenceError, "mismatch"):
+            _raw_runtime_projection(runtime)
+
+    def test_source_attestation_rejects_symlinked_source_entries(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w5-source-shadow-") as root:
+            shadow = Path(root)
+            for relative in source_attestation_template()["entries"]:
+                target = REPO_ROOT / relative
+                link = shadow / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+            with self.assertRaisesRegex(W5IncompatibleSource, "SOURCE_FILE_UNAVAILABLE"):
+                verify_source_attestation(source_attestation_template(), source_root=shadow)
 
     def test_no_real_process_or_network_surface(self) -> None:
         root = REPO_ROOT / "modules" / "w5_dispatch_bridge_s0"

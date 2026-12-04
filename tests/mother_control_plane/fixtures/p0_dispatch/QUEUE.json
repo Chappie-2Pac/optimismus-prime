@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "updated": "2026-11-28T00:00:00Z",
+  "tasks": [
+    {
+      "id": "p0-fixture-card-001",
+      "status": "READY",
+      "title": "P0 single-card dispatch fixture"
+    }
+  ]
+}

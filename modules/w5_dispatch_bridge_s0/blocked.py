@@ -36,10 +36,12 @@ from .verifier import (
     RUNTIME_KEYS,
     RUNTIME_ROW_FIELDS,
     SOURCE_CONTRACT,
+    TRANSACTION_ROW_FIELDS,
     _payload,
     _projection,
     _raw_runtime_projection,
     _required_keys,
+    _verify_transaction_journal,
 )
 
 
@@ -141,9 +143,15 @@ def _verify_blocked_runtime(runtime: Any) -> dict[str, Any]:
     for value, label in ((runtime["receipts"], "runtime.receipts"), (runtime["reviews"], "runtime.reviews"), (runtime["acceptance_txns"], "runtime.acceptance_txns"), (runtime["next_card_intents"], "runtime.next_card_intents")):
         if not isinstance(value, list) or value:
             raise W5EvidenceError(f"{label}: blocked C0-C3 must be empty")
+    transactions = runtime.get("transactions")
+    if not isinstance(transactions, list):
+        raise W5EvidenceError("runtime.transactions: list required")
+    for index, transaction in enumerate(transactions):
+        if set(_mapping(transaction, f"runtime.transactions[{index}]")) != TRANSACTION_ROW_FIELDS:
+            raise W5EvidenceError(f"runtime.transactions[{index}]: schema drift")
     counts = _mapping(runtime.get("counts"), "runtime.counts")
-    _required_keys(counts, {"runs", "cards", "attempts", "dispatches", "receipts", "events"}, "runtime.counts")
-    if dict(counts) != {"runs": 1, "cards": 1, "attempts": 1, "dispatches": 1, "receipts": 0, "events": 14}:
+    _required_keys(counts, {"runs", "cards", "attempts", "dispatches", "receipts", "events", "transactions"}, "runtime.counts")
+    if dict(counts) != {"runs": 1, "cards": 1, "attempts": 1, "dispatches": 1, "receipts": 0, "events": 14, "transactions": len(transactions)} or len(transactions) != 4:
         raise W5EvidenceError("blocked runtime counts drift")
     events = runtime.get("events")
     if not isinstance(events, list) or len(events) != 14:
@@ -212,19 +220,42 @@ def _verify_blocked_events(info: Mapping[str, Any]) -> dict[str, Any]:
     events = info["events"]
     by_no: dict[int, Mapping[str, Any]] = {}
     event_ids: set[str] = set()
+    previous_event_hash: str | None = None
+    previous_event_no = 0
     for expected_no, raw in enumerate(events, 1):
         event = _mapping(raw, f"event[{expected_no - 1}]")
         if set(event) != EVENT_ROW_FIELDS:
             raise W5EvidenceError("blocked event schema drift")
         event_no = _exact_int(event.get("event_no"), f"event[{expected_no - 1}].event_no", minimum=1)
-        if event_no != expected_no or event.get("run_id") != info["run_id"]:
+        if event_no <= previous_event_no or event.get("run_id") != info["run_id"]:
             raise W5EvidenceError("blocked event sequence/run drift")
         event_id = _text(event.get("event_id"), f"event[{expected_no - 1}].event_id")
         if event_id in event_ids:
             raise W5EvidenceError("blocked event identity is duplicated")
         event_ids.add(event_id)
+        if event.get("previous_event_hash") != previous_event_hash:
+            raise W5EvidenceError("blocked event predecessor hash drift")
+        event_core = {
+            "schema": "prime-control-event.v1",
+            "event_id": event["event_id"],
+            "event_no": event["event_no"],
+            "run_id": event["run_id"],
+            "entity_type": event["entity_type"],
+            "entity_id": event["entity_id"],
+            "event_type": event["event_type"],
+            "from_state": event["from_state"],
+            "to_state": event["to_state"],
+            "payload_json": event["payload_json"],
+            "created_at": event["created_at"],
+            "previous_event_hash": event["previous_event_hash"],
+        }
+        if event.get("event_hash") != canonical_hash(event_core):
+            raise W5EvidenceError("blocked event hash drift")
+        previous_event_hash = event["event_hash"]
+        previous_event_no = event_no
         by_no[event_no] = event
-    if [by_no[number].get("event_type") for number in range(1, 15)] != BLOCKED_EVENT_TYPES:
+    ordered_events = [by_no[number] for number in sorted(by_no)]
+    if [event.get("event_type") for event in ordered_events] != BLOCKED_EVENT_TYPES:
         raise W5EvidenceError("blocked C0-C3 event sequence drift")
     identities = [
         ("Run", info["run_id"]),
@@ -262,9 +293,9 @@ def _verify_blocked_events(info: Mapping[str, Any]) -> dict[str, Any]:
         if (event.get("entity_type"), event.get("entity_id")) != (entity_type, entity_id) or (event.get("from_state"), event.get("to_state")) != transition:
             raise W5EvidenceError("blocked event entity/transition drift")
         _payload(event, f"event[{event['event_no']}]" )
-    intent = by_no[10]
-    claim = by_no[12]
-    spawn = by_no[14]
+    intent = ordered_events[9]
+    claim = ordered_events[11]
+    spawn = ordered_events[13]
     intent_payload = _payload(intent, "DISPATCH_INTENDED")
     if intent_payload.get("dispatch_key") != info["dispatch"]["dispatch_key"] or intent_payload.get("idempotency_key") != info["dispatch"]["idempotency_key"]:
         raise W5EvidenceError("blocked dispatch-intent payload drift")
@@ -540,6 +571,7 @@ def verify_blocked_ack_bundle_s1(
         info = _verify_blocked_runtime(bundle["runtime"])
         event_info = _verify_blocked_events(info)
         markers = _verify_blocked_markers(info["runtime"], info, event_info)
+        _verify_transaction_journal(info["runtime"], run_id=info["run_id"], markers=markers)
         witnesses = _verify_blocked_witnesses(bundle["state_witnesses"], info, markers)
         continue_intent = _verify_blocked_continue(bundle["continue_intent"], info, markers)
         blocked_ack = _verify_blocked_observation(bundle["blocked_ack"], info, event_info)

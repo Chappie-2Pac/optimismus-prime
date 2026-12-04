@@ -18,7 +18,7 @@ from modules.w5_dispatch_bridge_s0.prime_queue_writer import (  # noqa: E402
     InjectedPrimeQueueWriterCrash,
     PrimeQueueWriter,
 )
-from support.prime_fixture import make_project  # noqa: E402
+from support.prime_mcp_fixture import make_project  # noqa: E402
 
 
 class MutableClock:
@@ -62,7 +62,7 @@ class W5S23PrimeQueueWriterTests(unittest.TestCase):
         request: dict[str, object] = {
             "scope_id": self.scope_id,
             "transaction_id": "s23-tx-001",
-            "idempotency_key": "s23-idem-001",
+            "idempotency_key": "s23-a",
             "card_id": "card-1",
             "command": "start",
             "actor": "codex",
@@ -155,9 +155,8 @@ class W5S23PrimeQueueWriterTests(unittest.TestCase):
         self.assertEqual(changed_command["status"], "HOLD")
         self.assertEqual(changed_command["reason"], "QUEUE_WRITER_INTENT_CONFLICT")
 
-        changed_idempotency_key = "s23-" + "idem-other"
         changed_key = self.writer.execute_transition(
-            **self._request(idempotency_key=changed_idempotency_key, expected_queue_sha256=self._hash())
+            **self._request(idempotency_key="s23-b", expected_queue_sha256=self._hash())
         )
         self.assertEqual(changed_key["status"], "HOLD")
         self.assertEqual(changed_key["reason"], "QUEUE_WRITER_INTENT_CONFLICT")
@@ -173,7 +172,7 @@ class W5S23PrimeQueueWriterTests(unittest.TestCase):
         self.assertEqual(self.writer.read_scope(self.scope_id)["scope_status"], "IN_DOUBT")
         self.assertEqual(self.writer.read_operation(self.scope_id, request["idempotency_key"])["status"], "PREPARED")
         blocked = self.writer.execute_transition(
-            **self._request(transaction_id="s23-tx-002", idempotency_key="s23-idem-002")
+            **self._request(transaction_id="s23-tx-002", idempotency_key="s23-c")
         )
         self.assertEqual(blocked["status"], "HOLD")
         self.assertEqual(blocked["reason"], "SCOPE_NOT_CLEAN")

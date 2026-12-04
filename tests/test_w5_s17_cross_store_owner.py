@@ -93,7 +93,7 @@ class W5S17CrossStoreOwnerTests(unittest.TestCase):
             "schema_version": s17.OWNER_REQUEST_SCHEMA,
             "contract_role": s17.OWNER_ROLE,
             "transaction_id": self.replay["transaction_id"],
-            "idempotency_key": "s17-" + "idempotency-1",
+            "idempotency_key": "s17-a",
             "operation": s17.OWNER_OPERATION,
             "safety": {
                 "read_only": True,

@@ -33,7 +33,7 @@ from modules.w5_dispatch_bridge_s0.prime_queue_writer import (  # noqa: E402
     InjectedPrimeQueueWriterCrash,
     PrimeQueueWriter,
 )
-from support.prime_fixture import make_project  # noqa: E402
+from support.prime_mcp_fixture import make_project  # noqa: E402
 
 
 AUTHORITY_KEY = b"s25b-authority-key-0123456789"

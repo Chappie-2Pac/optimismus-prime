@@ -31,20 +31,20 @@ from modules.understanding_s0.path_policy import (
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 PROFILE_KEYS = {
     "schema_version", "project_id", "canonical_root", "allowed_roots",
-    "root_device", "root_inode", "path_policy_hash", "registry_snapshot_hash",
+    "root_device", "root_inode", "root_mount_id", "path_policy_hash", "registry_snapshot_hash",
     "status", "version", "source_ids",
 }
 SOURCE_KEYS = {
     "schema_version", "project_id", "source_id", "relative_root",
-    "root_device", "root_inode", "kind", "trust", "approval", "status",
+    "root_device", "root_inode", "root_mount_id", "kind", "trust", "approval", "status",
 }
 SCOPE_KEYS = {
     "scope_version", "project_id", "source_id", "root_relative",
     "include_rules", "exclude_rules", "file_types", "follow_symlinks",
     "cross_device", "max_files", "max_bytes",
 }
-FILE_KEYS = {"relative_path", "size", "mtime_ns", "mode", "device", "inode", "link_count", "sha256"}
-DENIED_KEYS = {"relative_path", "entry_kind", "reason_code", "detail"}
+FILE_KEYS = {"relative_path", "size", "mtime_ns", "mode", "device", "inode", "link_count", "sha256", "realpath_hash", "sensitivity", "mount_id"}
+DENIED_KEYS = {"relative_path", "entry_kind", "reason_code", "detail", "sensitivity"}
 COVERAGE_KEYS = {
     "requested_scope", "directories_seen", "entries_seen", "files_indexed",
     "bytes_indexed", "denied_entries", "complete", "unknown_remainder",
@@ -53,7 +53,7 @@ COVERAGE_KEYS = {
 MANIFEST_KEYS = {
     "schema_version", "project_id", "source_id", "relative_root",
     "path_policy_hash", "registry_snapshot_hash", "scope_hash", "status",
-    "state", "coverage", "files", "denied_entries", "source_device",
+    "state", "coverage", "files", "denied_entries", "source_device", "source_mount_id",
     "observed_at", "manifest_hash",
 }
 EVENT_KEYS = {
@@ -263,6 +263,7 @@ def _validate_profile_shape(profile: Any, collector: _Collector) -> bool:
             collector.add("ORDER_INVALID", "allowed_roots must be sorted and unique", artifact)
     _integer(profile.get("root_device"), "root_device", collector, artifact)
     _integer(profile.get("root_inode"), "root_inode", collector, artifact)
+    _integer(profile.get("root_mount_id"), "root_mount_id", collector, artifact)
     _hex(profile.get("path_policy_hash"), "path_policy_hash", collector, artifact)
     _hex(profile.get("registry_snapshot_hash"), "registry_snapshot_hash", collector, artifact)
     profile_status = profile.get("status")
@@ -311,6 +312,7 @@ def _validate_source_shape(source: Any, collector: _Collector) -> bool:
             pass
     _integer(source.get("root_device"), "root_device", collector, artifact)
     _integer(source.get("root_inode"), "root_inode", collector, artifact)
+    _integer(source.get("root_mount_id"), "root_mount_id", collector, artifact)
     _text(source.get("kind"), "kind", collector, artifact)
     source_trust = source.get("trust")
     if not isinstance(source_trust, str) or source_trust not in TRUST_VALUES:
@@ -338,6 +340,8 @@ def _validate_profile_sources(profile: Mapping[str, Any], sources: Sequence[Mapp
             collector.add("REGISTRY_BINDING", "source is absent from profile source_ids", "source-spec")
         if source.get("root_device") != profile.get("root_device"):
             collector.add("DEVICE_MISMATCH", "source device differs from project device", "source-spec")
+        if source.get("root_mount_id") != profile.get("root_mount_id"):
+            collector.add("MOUNT_MISMATCH", "source mount differs from project mount", "source-spec")
     expected_ids = profile.get("source_ids", [])
     comparable_seen = sorted(item for item in seen if isinstance(item, str))
     if sorted(item for item in expected_ids if isinstance(item, str)) != comparable_seen or len(comparable_seen) != len(expected_ids):
@@ -447,6 +451,10 @@ def _validate_file_records(files: Any, collector: _Collector) -> None:
         for field in ("size", "mtime_ns", "mode", "device", "inode", "link_count"):
             _integer(item.get(field), field, collector, "file-record")
         _hex(item.get("sha256"), "sha256", collector, "file-record")
+        _hex(item.get("realpath_hash"), "realpath_hash", collector, "file-record")
+        if item.get("sensitivity") != "normal":
+            collector.add("SENSITIVITY_INVALID", "indexed file must have normal sensitivity", "file-record")
+        _integer(item.get("mount_id"), "mount_id", collector, "file-record")
         path = item.get("relative_path")
         paths.append(path if isinstance(path, str) else repr(path))
     if paths != sorted(paths) or len(paths) != len(set(paths)):
@@ -473,6 +481,8 @@ def _validate_denied_records(entries: Any, collector: _Collector) -> None:
         _text(item.get("entry_kind"), "entry_kind", collector, "denied-entry")
         _text(item.get("reason_code"), "reason_code", collector, "denied-entry")
         _text(item.get("detail"), "detail", collector, "denied-entry", nonempty=False)
+        if item.get("sensitivity") not in {"unknown", "sensitive"}:
+            collector.add("SENSITIVITY_INVALID", "denied entry has invalid sensitivity", "denied-entry")
         path = item.get("relative_path")
         reason = item.get("reason_code")
         keys.append((path if isinstance(path, str) else repr(path), reason if isinstance(reason, str) else repr(reason)))
@@ -601,10 +611,15 @@ def verify_manifest(
     denied = manifest.get("denied_entries") if isinstance(manifest.get("denied_entries"), list) else []
     _validate_coverage(manifest.get("coverage"), files, denied, manifest.get("status"), collector)
     source_device = source.get("root_device")
+    source_mount_id = source.get("root_mount_id")
     if isinstance(source_device, int) and not isinstance(source_device, bool):
         for item in files:
             if isinstance(item, dict) and item.get("device") != source_device:
                 collector.add("DEVICE_MISMATCH", "file device differs from source device", artifact)
+    if isinstance(source_mount_id, int) and not isinstance(source_mount_id, bool):
+        for item in files:
+            if isinstance(item, dict) and item.get("mount_id") != source_mount_id:
+                collector.add("MOUNT_MISMATCH", "file mount differs from source mount", artifact)
     coverage_value = manifest.get("coverage") if isinstance(manifest.get("coverage"), dict) else {}
     if manifest.get("source_device") is not None:
         _integer(manifest.get("source_device"), "source_device", collector, artifact)
@@ -613,6 +628,12 @@ def verify_manifest(
     else:
         if manifest.get("status") != "DENIED" or coverage_value.get("directories_seen", 0) != 0:
             collector.add("DEVICE_MISMATCH", "observed scan must bind a source device", artifact)
+    if manifest.get("source_mount_id") is not None:
+        _integer(manifest.get("source_mount_id"), "source_mount_id", collector, artifact)
+        if manifest.get("source_mount_id") != source.get("root_mount_id"):
+            collector.add("MOUNT_MISMATCH", "manifest source_mount_id differs from source", artifact)
+    elif manifest.get("status") != "DENIED" or coverage_value.get("directories_seen", 0) != 0:
+        collector.add("MOUNT_MISMATCH", "observed scan must bind a source mount", artifact)
     _timestamp(manifest.get("observed_at"), "observed_at", collector, artifact)
     _hex(manifest.get("manifest_hash"), "manifest_hash", collector, artifact)
     hash_payload = {key: manifest.get(key) for key in MANIFEST_KEYS if key not in {"observed_at", "manifest_hash"}}

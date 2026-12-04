@@ -19,8 +19,8 @@ except ImportError:  # direct server execution
     from prime_policy import CARD_ID_RE, PolicyError, safe_generated_id, safe_path
 
 
-ENGINE_PATH = Path(__file__).resolve().parents[1] / "modules" / "local-mother-session" / "task_engine" / "local_ai_tasks.py"
-STATE_PATH = Path(__file__).resolve().parents[1] / "modules" / "local-mother-session" / "task_engine" / "local_ai_state.py"
+ENGINE_PATH = Path(__file__).resolve().parents[1] / "modules" / "task_engine" / "local_ai_tasks.py"
+STATE_PATH = Path(__file__).resolve().parents[1] / "modules" / "task_engine" / "local_ai_state.py"
 MCP_ACTORS = {"codex", "local-ai", "shared"}
 MAX_REASON = 4096
 

@@ -55,6 +55,7 @@ RUNTIME_KEYS = {
     "commit_markers",
     "events",
     "next_card_intents",
+    "transactions",
     "counts",
 }
 TOP_LEVEL_KEYS = {
@@ -149,13 +150,29 @@ RAW_PROJECTION_FIELDS = {
 }
 RUNTIME_ROW_FIELDS = {
     "projects": RAW_PROJECTION_FIELDS["projects"],
-    "runs": RAW_PROJECTION_FIELDS["runs"],
+    "runs": RAW_PROJECTION_FIELDS["runs"] | {"budget", "next_action", "input_spec"},
     "cards": RAW_PROJECTION_FIELDS["cards"] | {"non_goals", "dependencies", "postconditions", "attempt_ids"},
     "attempts": RAW_PROJECTION_FIELDS["attempts"],
     "dispatches": RAW_PROJECTION_FIELDS["dispatches"],
 }
+TRANSACTION_ROW_FIELDS = {
+    "transaction_id",
+    "run_id",
+    "operation_key",
+    "idempotency_key",
+    "state",
+    "payload_json",
+    "transaction_hash",
+    "created_at",
+    "committed_at",
+    "payload",
+}
 MARKER_ROW_FIELDS = {"run_id", "commit_point", "operation_key", "status", "marker_hash", "payload_json", "created_at", "payload"}
-EVENT_ROW_FIELDS = {"event_id", "event_no", "run_id", "entity_type", "entity_id", "event_type", "from_state", "to_state", "payload_json", "created_at", "payload"}
+EVENT_ROW_FIELDS = {
+    "event_id", "event_no", "run_id", "entity_type", "entity_id", "event_type",
+    "from_state", "to_state", "payload_json", "created_at", "payload",
+    "previous_event_hash", "event_hash",
+}
 STATE_WITNESS_OPERATIONS = (
     "run-admit",
     "dispatch-intent",
@@ -220,6 +237,25 @@ def _payload(value: Mapping[str, Any], label: str) -> Mapping[str, Any]:
     elif parsed_payload is not None and canonical_json(_mapping(payload, f"{label}.payload")) != canonical_json(_mapping(parsed_payload, f"{label}.payload_json")):
         raise W5EvidenceError(f"{label}: payload/payload_json mismatch")
     return _mapping(payload, f"{label}.payload")
+
+
+def _verify_json_aliases(value: Mapping[str, Any], label: str) -> None:
+    """Require every enriched ``*_json`` field to match its parsed alias."""
+
+    for key, raw_json in value.items():
+        if not key.endswith("_json"):
+            continue
+        alias = key[:-5]
+        if alias not in value:
+            raise W5EvidenceError(f"{label}: missing parsed alias for {key}")
+        if not isinstance(raw_json, str):
+            raise W5EvidenceError(f"{label}.{key}: JSON source must be a string")
+        try:
+            parsed = json.loads(raw_json)
+        except (TypeError, ValueError) as exc:
+            raise W5EvidenceError(f"{label}.{key}: JSON source invalid") from exc
+        if canonical_json(value[alias]) != canonical_json(parsed):
+            raise W5EvidenceError(f"{label}: {alias}/{key} mismatch")
 
 
 def _verify_policy(value: Any) -> dict[str, Any]:
@@ -325,6 +361,7 @@ def _raw_runtime_projection(runtime: Mapping[str, Any]) -> dict[str, list[dict[s
             row = dict(_mapping(raw, f"runtime.{table}[{index}]"))
             if set(row) != RUNTIME_ROW_FIELDS[table]:
                 raise W5EvidenceError(f"runtime.{table}[{index}]: W2.5 snapshot schema drift")
+            _verify_json_aliases(row, f"runtime.{table}[{index}]")
             # ControlPlane.snapshot keeps the original SQLite *_json column
             # and adds a parsed alias.  The marker projection hashes only the
             # original SQLite row, so remove those derived aliases.
@@ -334,6 +371,55 @@ def _raw_runtime_projection(runtime: Mapping[str, Any]) -> dict[str, list[dict[s
             raw_rows.append(row)
         projection[table] = raw_rows
     return projection
+
+
+def _verify_transaction_journal(
+    runtime: Mapping[str, Any],
+    *,
+    run_id: str,
+    markers: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Verify the immutable transaction rows that back the phase markers."""
+
+    rows = runtime.get("transactions")
+    if not isinstance(rows, list) or len(rows) != len(markers):
+        raise W5EvidenceError("runtime.transactions: transaction/marker cardinality drift")
+    by_operation: dict[str, Mapping[str, Any]] = {}
+    for index, raw in enumerate(rows):
+        transaction = _mapping(raw, f"runtime.transactions[{index}]")
+        if set(transaction) != TRANSACTION_ROW_FIELDS:
+            raise W5EvidenceError(f"runtime.transactions[{index}]: schema drift")
+        operation = _text(transaction.get("operation_key"), f"runtime.transactions[{index}].operation_key")
+        if operation in by_operation:
+            raise W5EvidenceError("runtime.transactions: duplicate operation")
+        if operation not in markers:
+            raise W5EvidenceError("runtime.transactions: operation is not marker-bound")
+        if transaction.get("run_id") != run_id or transaction.get("state") != "COMMITTED":
+            raise W5EvidenceError("runtime.transactions: identity/state drift")
+        expected_id = f"txn-{canonical_hash({'run_id': run_id, 'operation_key': operation})}"
+        if transaction.get("transaction_id") != expected_id:
+            raise W5EvidenceError("runtime.transactions: transaction identity drift")
+        if transaction.get("idempotency_key") != f"txn-key:{run_id}:{operation}":
+            raise W5EvidenceError("runtime.transactions: idempotency drift")
+        _text(transaction.get("created_at"), f"runtime.transactions[{index}].created_at")
+        _text(transaction.get("committed_at"), f"runtime.transactions[{index}].committed_at")
+        payload = _mapping(transaction.get("payload"), f"runtime.transactions[{index}].payload")
+        if set(payload) != {"run_id", "operation_key", "commit_point", "status", "marker_hash"}:
+            raise W5EvidenceError("runtime.transactions: payload schema drift")
+        if dict(payload) != {
+            "run_id": run_id,
+            "operation_key": operation,
+            "commit_point": markers[operation].get("commit_point"),
+            "status": markers[operation].get("status"),
+            "marker_hash": markers[operation].get("marker_hash"),
+        }:
+            raise W5EvidenceError("runtime.transactions: marker binding drift")
+        if transaction.get("transaction_hash") != canonical_hash({**dict(payload), "state": "COMMITTED"}):
+            raise W5EvidenceError("runtime.transactions: transaction hash drift")
+        _payload(transaction, f"runtime.transactions[{index}]")
+        by_operation[operation] = transaction
+    if set(by_operation) != set(markers):
+        raise W5EvidenceError("runtime.transactions: marker set drift")
 
 
 def _verify_markers(runtime: Mapping[str, Any], run_id: str, dispatch_id: str, attempt_id: str) -> dict[str, Mapping[str, Any]]:
@@ -429,16 +515,43 @@ def _verify_events(
     if not isinstance(events, list) or not events:
         raise W5EvidenceError("runtime.events: non-empty list required")
     by_no: dict[int, Mapping[str, Any]] = {}
+    event_ids: set[str] = set()
+    previous_event_hash: str | None = None
+    previous_event_no = 0
     for expected_no, raw in enumerate(events, 1):
         event = _mapping(raw, f"event[{expected_no - 1}]")
         if set(event) != EVENT_ROW_FIELDS:
             raise W5EvidenceError(f"event[{expected_no - 1}]: W2.5 snapshot schema drift")
         event_no = _exact_int(event.get("event_no"), f"event[{expected_no - 1}].event_no", minimum=1)
-        if event_no != expected_no or event_no in by_no:
-            raise W5EvidenceError("W5 event history is not contiguous")
+        if event_no <= previous_event_no or event_no in by_no:
+            raise W5EvidenceError("W5 event history is not strictly increasing")
         if event.get("run_id") != run_id:
             raise W5EvidenceError("foreign event in W5 bridge history")
-        _text(event.get("event_id"), f"event[{expected_no - 1}].event_id")
+        event_id = _text(event.get("event_id"), f"event[{expected_no - 1}].event_id")
+        if event_id in event_ids:
+            raise W5EvidenceError("W5 event identity is duplicated")
+        event_ids.add(event_id)
+        _payload(event, f"event[{expected_no - 1}]")
+        if event.get("previous_event_hash") != previous_event_hash:
+            raise W5EvidenceError("W5 event predecessor hash drift")
+        event_core = {
+            "schema": "prime-control-event.v1",
+            "event_id": event["event_id"],
+            "event_no": event["event_no"],
+            "run_id": event["run_id"],
+            "entity_type": event["entity_type"],
+            "entity_id": event["entity_id"],
+            "event_type": event["event_type"],
+            "from_state": event["from_state"],
+            "to_state": event["to_state"],
+            "payload_json": event["payload_json"],
+            "created_at": event["created_at"],
+            "previous_event_hash": event["previous_event_hash"],
+        }
+        if event.get("event_hash") != canonical_hash(event_core):
+            raise W5EvidenceError("W5 event hash drift")
+        previous_event_hash = event["event_hash"]
+        previous_event_no = event_no
         by_no[event_no] = event
     expected_types = [
         "RUN_CREATED",
@@ -687,9 +800,15 @@ def _verify_runtime(runtime: Any) -> dict[str, Any]:
             raise W5EvidenceError(f"{label}: list required")
         if value:
             raise W5EvidenceError(f"{label}: W5 C1-C4 must be empty")
+    transactions = runtime.get("transactions")
+    if not isinstance(transactions, list):
+        raise W5EvidenceError("runtime.transactions: list required")
+    for index, transaction in enumerate(transactions):
+        if set(_mapping(transaction, f"runtime.transactions[{index}]")) != TRANSACTION_ROW_FIELDS:
+            raise W5EvidenceError(f"runtime.transactions[{index}]: schema drift")
     counts = _mapping(runtime.get("counts"), "runtime.counts")
-    _required_keys(counts, {"runs", "cards", "attempts", "dispatches", "receipts", "events"}, "runtime.counts")
-    expected_counts = {"runs": 1, "cards": 1, "attempts": 1, "dispatches": 1, "receipts": 0, "events": len(runtime["events"])}
+    _required_keys(counts, {"runs", "cards", "attempts", "dispatches", "receipts", "events", "transactions"}, "runtime.counts")
+    expected_counts = {"runs": 1, "cards": 1, "attempts": 1, "dispatches": 1, "receipts": 0, "events": len(runtime["events"]), "transactions": len(transactions)}
     if dict(counts) != expected_counts:
         raise W5EvidenceError("runtime counts drift")
 
@@ -769,6 +888,7 @@ def _verify_runtime(runtime: Any) -> dict[str, Any]:
         raise W5EvidenceError("attempt/dispatch command binding drift")
     identity = _identity_from_dispatch(dispatch)
     markers = _verify_markers(runtime, run_id, dispatch_id, attempt_id)
+    _verify_transaction_journal(runtime, run_id=run_id, markers=markers)
     marker_identity = _normalize_ack_identity(_payload(markers["executor-ack"], "executor-ack").get("identity"), "executor-ack.identity")
     if marker_identity != identity:
         raise W5EvidenceError("C4 marker executor identity drift")

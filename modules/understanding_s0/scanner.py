@@ -19,7 +19,12 @@ from .model import (
     SourceManifest,
     SourceSpec,
 )
-from .path_policy import PathPolicyError, open_directory_nofollow, open_relative_directory
+from .path_policy import (
+    PathPolicyError,
+    mount_id_for_fd,
+    open_directory_nofollow,
+    open_relative_directory,
+)
 
 
 Clock = Callable[[], str]
@@ -58,8 +63,16 @@ class _State:
     unknown_remainder: bool = False
     reasons: Set[str] = field(default_factory=set)
 
-    def deny(self, relative_path: str, entry_kind: str, reason: str, detail: str, unknown: bool = True) -> None:
-        self.denied.append(DeniedEntry(relative_path, entry_kind, reason, detail[:240]))
+    def deny(
+        self,
+        relative_path: str,
+        entry_kind: str,
+        reason: str,
+        detail: str,
+        unknown: bool = True,
+        sensitivity: str = "unknown",
+    ) -> None:
+        self.denied.append(DeniedEntry(relative_path, entry_kind, reason, detail[:240], sensitivity))
         self.reasons.add(reason)
         if unknown:
             self.unknown_remainder = True
@@ -114,7 +127,7 @@ class ReadOnlyScanner:
                 return True
         return False
 
-    def _walk(self, fd: int, relative_directory: str, source_device: int, state: _State,
+    def _walk(self, fd: int, relative_directory: str, source_device: int, source_mount_id: int, state: _State,
               after_read_hook: Optional[AfterReadHook]) -> None:
         try:
             names = sorted(os.listdir(fd))
@@ -147,6 +160,7 @@ class ReadOnlyScanner:
                     "SENSITIVE_PATH_DENIED",
                     "policy excludes secret or control material",
                     unknown=stat.S_ISDIR(mode),
+                    sensitivity="sensitive",
                 )
                 continue
 
@@ -162,12 +176,17 @@ class ReadOnlyScanner:
                     continue
                 try:
                     child_stat = os.fstat(child_fd)
-                    if child_stat.st_dev != source_device:
+                    try:
+                        child_mount_id = mount_id_for_fd(child_fd)
+                    except PathPolicyError as exc:
+                        state.deny(relative_path, "directory", "MOUNT_ID_UNAVAILABLE", str(exc))
+                        continue
+                    if child_stat.st_dev != source_device or child_mount_id != source_mount_id:
                         state.deny(relative_path, "directory", "DEVICE_BOUNDARY", "directory changed device")
                         continue
                     child_identity = self._stable_identity(child_stat)
                     state.directories_seen += 1
-                    self._walk(child_fd, relative_path, source_device, state, after_read_hook)
+                    self._walk(child_fd, relative_path, source_device, source_mount_id, state, after_read_hook)
                     try:
                         path_after = os.stat(name, dir_fd=fd, follow_symlinks=False)
                         if (not stat.S_ISDIR(path_after.st_mode)
@@ -188,6 +207,13 @@ class ReadOnlyScanner:
                 state.deny(relative_path, "special", "SPECIAL_FILE_DENIED", "only regular files are indexed", unknown=False)
                 continue
 
+            # A regular file with multiple hard links can be reachable through
+            # an unregistered path.  It is therefore not safe to treat it as
+            # an isolated source member; fail closed before opening it.
+            if before.st_nlink > 1:
+                state.deny(relative_path, "file", "HARDLINK_NOT_ALLOWED", "hard-linked files are outside the registered scope")
+                continue
+
             if state.max_bytes is not None and state.bytes_indexed + before.st_size > state.max_bytes:
                 state.deny(relative_path, "file", "BYTE_BUDGET_EXCEEDED", "file was not read")
                 state.budget_stop("BYTE_BUDGET_EXCEEDED")
@@ -202,7 +228,16 @@ class ReadOnlyScanner:
 
             try:
                 opened = os.fstat(file_fd)
-                if not stat.S_ISREG(opened.st_mode) or self._identity(opened) != self._identity(before):
+                try:
+                    opened_mount_id = mount_id_for_fd(file_fd)
+                except PathPolicyError as exc:
+                    state.deny(relative_path, "file", "MOUNT_ID_UNAVAILABLE", str(exc))
+                    continue
+                if (
+                    not stat.S_ISREG(opened.st_mode)
+                    or opened_mount_id != source_mount_id
+                    or self._identity(opened) != self._identity(before)
+                ):
                     state.deny(relative_path, "file", "PROVENANCE_DRIFT", "file identity changed before read")
                     continue
                 digest = hashlib.sha256()
@@ -283,6 +318,11 @@ class ReadOnlyScanner:
                         inode=after.st_ino,
                         link_count=after.st_nlink,
                         sha256=digest.hexdigest(),
+                        realpath_hash=hashlib.sha256(
+                            os.readlink(f"/proc/self/fd/{file_fd}").encode("utf-8")
+                        ).hexdigest(),
+                        sensitivity="normal",
+                        mount_id=opened_mount_id,
                     )
                 )
                 state.bytes_indexed += after.st_size
@@ -323,12 +363,17 @@ class ReadOnlyScanner:
 
         state = _State(max_files=max_files, max_bytes=max_bytes)
         source_device: Optional[int] = None
+        source_mount_id: Optional[int] = None
         root_fd: Optional[int] = None
         source_fd: Optional[int] = None
         try:
             root_fd = open_directory_nofollow(project.canonical_root)
             root_stat = os.fstat(root_fd)
-            if self._stable_identity(root_stat) != (project.root_device, project.root_inode, stat.S_IFDIR):
+            root_mount_id = mount_id_for_fd(root_fd)
+            if (
+                self._stable_identity(root_stat) != (project.root_device, project.root_inode, stat.S_IFDIR)
+                or root_mount_id != project.root_mount_id
+            ):
                 state.deny(
                     source.relative_root or ".",
                     "source",
@@ -339,15 +384,16 @@ class ReadOnlyScanner:
                 source_fd = open_relative_directory(root_fd, source.relative_root)
                 source_stat = os.fstat(source_fd)
                 source_device = source_stat.st_dev
+                source_mount_id = mount_id_for_fd(source_fd)
                 expected_source = (source.root_device, source.root_inode, stat.S_IFDIR)
-                if self._stable_identity(source_stat) != expected_source:
+                if self._stable_identity(source_stat) != expected_source or source_mount_id != source.root_mount_id:
                     state.deny(
                         source.relative_root or ".",
                         "source",
                         "SOURCE_ROOT_DRIFT",
                         "registered source root identity changed",
                     )
-                elif source_stat.st_dev != root_stat.st_dev:
+                elif source_stat.st_dev != root_stat.st_dev or source_mount_id != root_mount_id:
                     state.deny(
                         source.relative_root or ".",
                         "directory",
@@ -356,7 +402,7 @@ class ReadOnlyScanner:
                     )
                 else:
                     state.directories_seen = 1
-                    self._walk(source_fd, "", source_device, state, after_read_hook)
+                    self._walk(source_fd, "", source_device, source_mount_id, state, after_read_hook)
         except (OSError, PathPolicyError) as exc:
             state.deny(source.relative_root or ".", "source", "SOURCE_UNAVAILABLE", str(exc))
         finally:
@@ -366,12 +412,16 @@ class ReadOnlyScanner:
                 try:
                     verify_root_fd = open_directory_nofollow(project.canonical_root)
                     verify_root_stat = os.fstat(verify_root_fd)
+                    verify_root_mount_id = mount_id_for_fd(verify_root_fd)
                     verify_source_fd = open_relative_directory(verify_root_fd, source.relative_root)
                     verify_source_stat = os.fstat(verify_source_fd)
+                    verify_source_mount_id = mount_id_for_fd(verify_source_fd)
                     if (self._stable_identity(verify_root_stat)
                             != (project.root_device, project.root_inode, stat.S_IFDIR)
+                            or verify_root_mount_id != project.root_mount_id
                             or self._stable_identity(verify_source_stat)
-                            != (source.root_device, source.root_inode, stat.S_IFDIR)):
+                            != (source.root_device, source.root_inode, stat.S_IFDIR)
+                            or verify_source_mount_id != source.root_mount_id):
                         state.deny(
                             source.relative_root or ".",
                             "source",
@@ -409,6 +459,7 @@ class ReadOnlyScanner:
             files=tuple(sorted(state.files, key=lambda item: item.relative_path)),
             denied_entries=tuple(sorted(state.denied, key=lambda item: (item.relative_path, item.reason_code))),
             source_device=source_device,
+            source_mount_id=source_mount_id,
             observed_at=finished_at,
         )
         event = ScanEvent(

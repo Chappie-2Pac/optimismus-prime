@@ -282,7 +282,7 @@ class W5S11TransactionAuthorityTests(unittest.TestCase):
 
     def test_prime_consume_and_p0_acceptance_are_hard_holds(self) -> None:
         result = evaluate_authoritative_transaction_contract(self.contract(effect_mode="PRIME_CONSUME"))
-        self.assertEqual(result["reason"], "PRIME_TX_AUTHORITY_PRIME_CONSUME_UNIMPLEMENTED")
+        self.assertEqual(result["reason"], "PRIME_TX_AUTHORITY_PRIME_CONSUME_DISABLED")
         self.assert_actionless(result)
 
         contract = self.contract()

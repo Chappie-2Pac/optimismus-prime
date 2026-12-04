@@ -44,7 +44,7 @@ STATE_KEYS = frozenset({"run", "card", "attempt", "dispatch"})
 IDENTITY_ORDER = ("run_id", "card_id", "attempt_id", "dispatch_id")
 STATE_ORDER = ("run", "card", "attempt", "dispatch")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
-EXPECTED_SOURCE_ATTESTATION_HASH = "d4d62852319ef50bfbc7090d57e8dea7d0252f02941412b855e89cd877a9db21"
+EXPECTED_SOURCE_ATTESTATION_HASH = "0112b8fa4b6c65b7cd33304b167f777ec6ef6fe07b26d3bff325327a1cf73020"
 MAX_STRING_LENGTH = 256
 MAX_FINDINGS = 8
 

@@ -18,6 +18,58 @@ TRUST_VALUES = {"trusted", "reviewed", "untrusted", "tainted", "historical", "hy
 PROTECTED_ROOTS = ("/proc", "/sys", "/dev")
 
 
+def _decode_mountinfo_path(value: str) -> str:
+    """Decode the octal escaping used for paths in /proc/self/mountinfo."""
+
+    def replace(match: re.Match[str]) -> str:
+        return chr(int(match.group(1), 8))
+
+    return re.sub(r"\\([0-7]{3})", replace, value)
+
+
+def mount_id_for_path(path: os.PathLike[str] | str) -> int:
+    """Return the Linux mount ID owning *path*.
+
+    ``st_dev`` is not sufficient for bind mounts: two mounts can expose the
+    same device number while having different mount boundaries.  The mount
+    ID is read from the kernel's mount table and the most-specific mountpoint
+    is selected.  Failure is explicit so callers can fail closed.
+    """
+
+    candidate = os.path.normpath(os.path.abspath(os.fspath(path)))
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise PathPolicyError("mount identity is unavailable") from exc
+    best: tuple[int, str] | None = None
+    for line in mountinfo.splitlines():
+        fields = line.split(" ")
+        if len(fields) < 6:
+            continue
+        mountpoint = _decode_mountinfo_path(fields[4])
+        if candidate == mountpoint or candidate.startswith(mountpoint.rstrip("/") + "/"):
+            if best is None or len(mountpoint) > len(best[1]):
+                try:
+                    best = (int(fields[0]), mountpoint)
+                except ValueError:
+                    continue
+    if best is None:
+        raise PathPolicyError(f"mount identity not found for {candidate}")
+    return best[0]
+
+
+def mount_id_for_fd(fd: int) -> int:
+    """Return the mount ID for an already opened descriptor."""
+
+    try:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError as exc:
+        raise PathPolicyError("mount identity is unavailable for descriptor") from exc
+    if target.endswith(" (deleted)"):
+        target = target[:-10]
+    return mount_id_for_path(target)
+
+
 def validate_id(value: str, label: str) -> str:
     if not isinstance(value, str) or not ID_RE.fullmatch(value):
         raise PathPolicyError(f"{label} has an invalid stable identifier")

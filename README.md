@@ -70,6 +70,8 @@ Python 3.11 or newer is supported.
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install 'pytest>=8,<9'
+python3 scripts/prime_public_release_audit.py --json
+python3 scripts/prime_verify_16_layers.py --json --require-complete
 python3 -m pytest -q -p no:cacheprovider
 ```
 
@@ -87,6 +89,8 @@ external project checkout.
 | `modules/w5_dispatch_bridge_s0/` | Dispatch evidence, queue writes, receipts, replay, and recovery |
 | `mcp/prime_policy.py` | Narrow fail-closed policy boundary |
 | `mcp/prime_writes.py` | Explicit write boundary |
+| `packaging/` | Public core installer and read-only launcher |
+| `contracts/` | Machine-readable layer acceptance contract |
 | `docs/` | Architecture, security model, state machine, and verification map |
 | `tests/` | Contract, adversarial, fault-injection, and reproducibility tests |
 

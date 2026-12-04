@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import stat
@@ -13,6 +14,7 @@ from .path_policy import (
     PathPolicyError,
     absolute_path,
     is_same_or_under,
+    mount_id_for_fd,
     normalized_relative,
     open_directory_nofollow,
     open_output_root,
@@ -59,6 +61,150 @@ class UnderstandingRegistry:
         self._projects: Dict[str, ProjectProfile] = {}
         self._sources: Dict[Tuple[str, str], SourceSpec] = {}
         self._scan_counter = 0
+
+    @staticmethod
+    def _read_json_artifact(path: Path) -> dict:
+        """Read one registry artifact without following a final symlink."""
+
+        try:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RegistryError(f"registry artifact is not a regular file: {path.name}")
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            try:
+                raw = os.read(fd, 4 * 1024 * 1024 + 1)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise RegistryError(f"cannot read registry artifact: {path}") from exc
+        if len(raw) > 4 * 1024 * 1024:
+            raise RegistryError(f"registry artifact is too large: {path.name}")
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise RegistryError(f"registry artifact is invalid JSON: {path.name}") from exc
+        if not isinstance(value, dict):
+            raise RegistryError(f"registry artifact must be an object: {path.name}")
+        return value
+
+    @classmethod
+    def load_persisted(
+        cls,
+        output_root: os.PathLike[str] | str,
+        clock: Optional[Clock] = None,
+        scan_id_factory: Optional[IdFactory] = None,
+    ) -> "UnderstandingRegistry":
+        """Rehydrate a registry and revalidate every persisted binding.
+
+        The in-memory dictionaries remain a cache; the write-once JSON
+        profiles are the restart source.  Any tamper, missing source, path
+        replacement, device drift, or mount drift aborts the load.
+        """
+
+        registry = cls(output_root, clock=clock, scan_id_factory=scan_id_factory)
+        try:
+            projects_dir = Path(registry.output_root) / "registry" / "projects"
+            sources_dir = Path(registry.output_root) / "registry" / "sources"
+            if not projects_dir.exists():
+                return registry
+            if projects_dir.is_symlink() or not projects_dir.is_dir():
+                raise RegistryError("registry/projects is not a real directory")
+            latest: dict[str, tuple[int, dict]] = {}
+            for project_dir in sorted(projects_dir.iterdir(), key=lambda item: item.name):
+                validate_id(project_dir.name, "project_id")
+                if project_dir.is_symlink() or not project_dir.is_dir():
+                    raise RegistryError("project registry directory is not real")
+                for artifact in sorted(project_dir.glob("v*.json"), key=lambda item: item.name):
+                    if artifact.is_symlink() or not artifact.is_file():
+                        raise RegistryError("project registry artifact is not real")
+                    try:
+                        version = int(artifact.stem[1:])
+                    except ValueError as exc:
+                        raise RegistryError(f"invalid project profile version: {artifact.name}") from exc
+                    value = cls._read_json_artifact(artifact)
+                    if value.get("project_id") != project_dir.name:
+                        raise RegistryError("project profile directory binding drift")
+                    previous = latest.get(project_dir.name)
+                    if previous is None or version > previous[0]:
+                        latest[project_dir.name] = (version, value)
+
+            for project_id, (version, value) in sorted(latest.items()):
+                expected_keys = set(ProjectProfile(
+                    "project-profile.v1", project_id, "/", ("/",), 0, 0, 0, "0" * 64, "0" * 64, "REGISTERED", version, ()
+                ).to_dict())
+                if set(value) != expected_keys:
+                    raise RegistryError(f"project profile schema drift: {project_id}")
+                profile = ProjectProfile(
+                    schema_version=value["schema_version"], project_id=value["project_id"],
+                    canonical_root=value["canonical_root"], allowed_roots=tuple(value["allowed_roots"]),
+                    root_device=value["root_device"], root_inode=value["root_inode"],
+                    root_mount_id=value["root_mount_id"], path_policy_hash=value["path_policy_hash"],
+                    registry_snapshot_hash=value["registry_snapshot_hash"], status=value["status"],
+                    version=value["version"], source_ids=tuple(value["source_ids"]),
+                )
+                registry._projects[project_id] = profile
+
+            if sources_dir.exists():
+                if sources_dir.is_symlink() or not sources_dir.is_dir():
+                    raise RegistryError("registry/sources is not a real directory")
+                for project_dir in sorted(sources_dir.iterdir(), key=lambda item: item.name):
+                    validate_id(project_dir.name, "project_id")
+                    if project_dir.is_symlink() or not project_dir.is_dir():
+                        raise RegistryError("source registry directory is not real")
+                    for artifact in sorted(project_dir.glob("*.json"), key=lambda item: item.name):
+                        if artifact.is_symlink() or not artifact.is_file():
+                            raise RegistryError("source registry artifact is not real")
+                        value = cls._read_json_artifact(artifact)
+                        expected_keys = set(SourceSpec(
+                            "source-spec.v1", project_dir.name, artifact.stem, "", 0, 0, 0,
+                            "filesystem", "reviewed", "explicit", "REGISTERED"
+                        ).to_dict())
+                        if set(value) != expected_keys or value.get("project_id") != project_dir.name:
+                            raise RegistryError("source profile schema or directory binding drift")
+                        source = SourceSpec(
+                            schema_version=value["schema_version"], project_id=value["project_id"],
+                            source_id=value["source_id"], relative_root=value["relative_root"],
+                            root_device=value["root_device"], root_inode=value["root_inode"],
+                            root_mount_id=value["root_mount_id"], kind=value["kind"],
+                            trust=value["trust"], approval=value["approval"], status=value["status"],
+                        )
+                        registry._sources[(source.project_id, source.source_id)] = source
+
+            for project_id, profile in registry._projects.items():
+                sources = tuple(sorted(
+                    (item for item in registry._sources.values() if item.project_id == project_id),
+                    key=lambda item: item.source_id,
+                ))
+                if tuple(profile.source_ids) != tuple(item.source_id for item in sources):
+                    raise RegistryError(f"registry source list drift: {project_id}")
+                if registry._registry_hash(profile, sources) != profile.registry_snapshot_hash:
+                    raise RegistryError(f"registry snapshot hash drift: {project_id}")
+                profile_stat = require_directory(profile.canonical_root, "canonical_root")
+                profile_fd = open_directory_nofollow(profile.canonical_root)
+                try:
+                    if (profile_stat.st_dev, profile_stat.st_ino, mount_id_for_fd(profile_fd)) != (
+                        profile.root_device, profile.root_inode, profile.root_mount_id
+                    ):
+                        raise RegistryError(f"project path identity drift: {project_id}")
+                finally:
+                    os.close(profile_fd)
+                for source in sources:
+                    root_fd = open_directory_nofollow(profile.canonical_root)
+                    try:
+                        source_fd = open_relative_directory(root_fd, source.relative_root)
+                        try:
+                            source_stat = os.fstat(source_fd)
+                            identity = (source_stat.st_dev, source_stat.st_ino, mount_id_for_fd(source_fd))
+                        finally:
+                            os.close(source_fd)
+                    finally:
+                        os.close(root_fd)
+                    if identity != (source.root_device, source.root_inode, source.root_mount_id):
+                        raise RegistryError(f"source path identity drift: {project_id}/{source.source_id}")
+            return registry
+        except BaseException:
+            registry.close()
+            raise
 
     def close(self) -> None:
         output_fd = getattr(self, "_output_fd", None)
@@ -183,6 +329,11 @@ class UnderstandingRegistry:
             raise RegistryError("at least one allowed root is required")
         try:
             project_stat = require_directory(project_path, "canonical_root")
+            project_fd = open_directory_nofollow(project_path)
+            try:
+                project_mount_id = mount_id_for_fd(project_fd)
+            finally:
+                os.close(project_fd)
             for allowed_root in allowed:
                 require_directory(allowed_root, "allowed_root")
         except (OSError, PathPolicyError) as exc:
@@ -200,6 +351,7 @@ class UnderstandingRegistry:
             allowed_roots=allowed,
             root_device=project_stat.st_dev,
             root_inode=project_stat.st_ino,
+            root_mount_id=project_mount_id,
             path_policy_hash=self._policy_hash(project_path, allowed),
             registry_snapshot_hash="",
             status="REGISTERED",
@@ -246,7 +398,9 @@ class UnderstandingRegistry:
             try:
                 source_stat = os.fstat(source_fd)
                 project_stat = os.fstat(root_fd)
-                if source_stat.st_dev != project_stat.st_dev:
+                source_mount_id = mount_id_for_fd(source_fd)
+                project_mount_id = mount_id_for_fd(root_fd)
+                if source_stat.st_dev != project_stat.st_dev or source_mount_id != project_mount_id:
                     raise RegistryError("source crosses a device boundary")
             finally:
                 os.close(source_fd)
@@ -263,6 +417,7 @@ class UnderstandingRegistry:
             relative_root=relative,
             root_device=source_stat.st_dev,
             root_inode=source_stat.st_ino,
+            root_mount_id=source_mount_id,
             kind=kind,
             trust=trust,
             approval="explicit",

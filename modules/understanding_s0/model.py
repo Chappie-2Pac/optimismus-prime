@@ -32,6 +32,7 @@ class ProjectProfile:
     allowed_roots: Tuple[str, ...]
     root_device: int
     root_inode: int
+    root_mount_id: int
     path_policy_hash: str
     registry_snapshot_hash: str
     status: str
@@ -46,6 +47,7 @@ class ProjectProfile:
             "allowed_roots": list(self.allowed_roots),
             "root_device": self.root_device,
             "root_inode": self.root_inode,
+            "root_mount_id": self.root_mount_id,
             "path_policy_hash": self.path_policy_hash,
             "registry_snapshot_hash": self.registry_snapshot_hash,
             "status": self.status,
@@ -62,6 +64,7 @@ class SourceSpec:
     relative_root: str
     root_device: int
     root_inode: int
+    root_mount_id: int
     kind: str
     trust: str
     approval: str
@@ -75,6 +78,7 @@ class SourceSpec:
             "relative_root": self.relative_root,
             "root_device": self.root_device,
             "root_inode": self.root_inode,
+            "root_mount_id": self.root_mount_id,
             "kind": self.kind,
             "trust": self.trust,
             "approval": self.approval,
@@ -92,6 +96,9 @@ class FileRecord:
     inode: int
     link_count: int
     sha256: str
+    realpath_hash: str = ""
+    sensitivity: str = "normal"
+    mount_id: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -103,6 +110,9 @@ class FileRecord:
             "inode": self.inode,
             "link_count": self.link_count,
             "sha256": self.sha256,
+            "realpath_hash": self.realpath_hash,
+            "sensitivity": self.sensitivity,
+            "mount_id": self.mount_id,
         }
 
 
@@ -112,6 +122,7 @@ class DeniedEntry:
     entry_kind: str
     reason_code: str
     detail: str
+    sensitivity: str = "unknown"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -119,6 +130,7 @@ class DeniedEntry:
             "entry_kind": self.entry_kind,
             "reason_code": self.reason_code,
             "detail": self.detail,
+            "sensitivity": self.sensitivity,
         }
 
 
@@ -169,6 +181,7 @@ class SourceManifest:
     files: Tuple[FileRecord, ...]
     denied_entries: Tuple[DeniedEntry, ...]
     source_device: Optional[int]
+    source_mount_id: Optional[int]
     observed_at: str
 
     def hash_payload(self) -> Dict[str, Any]:
@@ -188,6 +201,7 @@ class SourceManifest:
             "files": [item.to_dict() for item in self.files],
             "denied_entries": [item.to_dict() for item in self.denied_entries],
             "source_device": self.source_device,
+            "source_mount_id": self.source_mount_id,
         }
 
     @property

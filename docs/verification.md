@@ -5,10 +5,14 @@ The test suite is deterministic and local. It uses temporary directories and SQL
 ## Quick command
 
 ```bash
+python3 scripts/prime_public_release_audit.py --json
+python3 scripts/prime_verify_16_layers.py --json --require-complete
 python3 -m pytest -q -p no:cacheprovider
 ```
 
-The public snapshot contains 1,180 collected Python tests after removing the 43 tests that exercise host-specific cross-repository MCP adapters. The count is intentionally reported as collection scope; pass/fail remains the result of the command above.
+The public snapshot contains the deterministic implementation and verification
+surface that ships with this repository. The count is intentionally reported
+as collection scope; pass/fail remains the result of the command above.
 
 ## Contract groups
 

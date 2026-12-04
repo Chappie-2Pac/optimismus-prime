@@ -1,0 +1,6 @@
+{
+  "max_workers": 1,
+  "acceptance_enabled": false,
+  "allow_following_card": false,
+  "network": "none"
+}

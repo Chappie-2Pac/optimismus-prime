@@ -1,0 +1,28 @@
+{
+  "schema": "prime-p0-dispatch.v1",
+  "project_id": "p0-fixture-project-001",
+  "run_id": "p0-fixture",
+  "run_dir_name_binding": false,
+  "card_id": "p0-fixture-card-001",
+  "goal_id": "p0-fixture-goal-001",
+  "plan_id": "p0-fixture-plan-001",
+  "plan_version": "p0-fixture.v1",
+  "paths": {
+    "queue": "QUEUE.json",
+    "plan": "plan.json",
+    "policy": "policy.json",
+    "input_snapshot": "input_snapshot.json"
+  },
+  "provenance": {
+    "queue": {"sha256": "03dba2b433cf524b95a0df62ebb7779804f7971ed3f015462e7345594fb506eb"},
+    "plan": {"sha256": "59cce7f4e8198240da6d6e8d389895cff043ba3b71fddb5b4d4d9e0cdcc5d332"},
+    "policy": {"sha256": "edd6ecf4e81557bbfac0f2cecb9a3996ef4b73a051773fa67b975a972fd41507"},
+    "input_snapshot": {"sha256": "920add59e91a358cf03c730bfc548cf34dc92f1ea2bb8d1f7ba8f89a96bbcca0"}
+  },
+  "worker": {
+    "ack_timeout_seconds": 2,
+    "hold_seconds": 30,
+    "behavior": "ack"
+  },
+  "non_goals": ["ACCEPTED", "DONE", "next card"]
+}

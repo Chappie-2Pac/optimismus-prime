@@ -83,7 +83,7 @@ class W5S18ReplayOwnerStoreTests(unittest.TestCase):
         self,
         *,
         state: dict | None = None,
-        key: str = "idempotency-s18-1",
+        key: str = "s18-a",
         transaction_id: str = "transaction-s18-1",
         intent: dict | None = None,
         owner_id: str = "owner-s18",
@@ -162,7 +162,7 @@ class W5S18ReplayOwnerStoreTests(unittest.TestCase):
         self.clock.value = 2000
         with self._open() as store:
             resolved = store.resolve_operation(SCOPE_ID, args["idempotency_key"])
-            missing = store.resolve_operation(SCOPE_ID, "idempotency-s18-missing")
+            missing = store.resolve_operation(SCOPE_ID, "s18-missing")
         self.assertEqual(resolved["status"], "REPLAYED")
         self.assertEqual(resolved["original_result"], first)
         self.assertEqual(missing["status"], "UNRESOLVED")
@@ -205,19 +205,19 @@ class W5S18ReplayOwnerStoreTests(unittest.TestCase):
     def test_same_transaction_with_different_key_is_conflict(self) -> None:
         self._advance()
         before = self._state()
-        result = self._advance(key="idempotency-" + "s18-other", transaction_id="transaction-" + "s18-1")
+        result = self._advance(key="s18-other", transaction_id="transaction-s18-1")
         self.assertEqual(result["reason"], "TRANSACTION_ID_CONFLICT")
         self.assertEqual(self._state(), before)
 
     def test_stale_state_head_and_non_monotone_sequence_are_rejected(self) -> None:
-        stale = self._args(key="idempotency-" + "s18-stale", transaction_id="transaction-" + "s18-stale")
+        stale = self._args(key="s18-stale", transaction_id="transaction-s18-stale")
         self._advance()
         with self._open() as store:
             result = store._advance_validated(**stale)
         self.assertEqual(result["reason"], "STATE_CAS_MISMATCH")
         self.assertEqual(self._state()["sequence"], 1)
 
-        result = self._advance(key="idempotency-" + "s18-2", transaction_id="transaction-" + "s18-2", next_sequence=1)
+        result = self._advance(key="s18-b", transaction_id="transaction-s18-2", next_sequence=1)
         self.assertEqual(result["reason"], "SEQUENCE_NOT_MONOTONE")
 
     def test_wrong_lease_token_owner_or_epoch_is_fail_closed(self) -> None:
@@ -260,8 +260,8 @@ class W5S18ReplayOwnerStoreTests(unittest.TestCase):
             owner_epoch=2,
             fencing_epoch=2,
             lease_token=NEW_LEASE_TOKEN,
-            key="idempotency-" + "s18-new",
-            transaction_id="transaction-" + "s18-new",
+            key="s18-new",
+            transaction_id="transaction-s18-new",
         )
         self.assertEqual(result["status"], "OWNER_CAS_COMMITTED")
 
@@ -303,7 +303,7 @@ class W5S18ReplayOwnerStoreTests(unittest.TestCase):
 
     def test_transition_gap_is_detected_not_repaired(self) -> None:
         self._advance()
-        second = self._args(key="idempotency-" + "s18-2", transaction_id="transaction-" + "s18-2")
+        second = self._args(key="s18-b", transaction_id="transaction-s18-2")
         with self._open() as store:
             store._advance_validated(**second)
         with sqlite3.connect(self.db_path) as conn:
@@ -314,7 +314,7 @@ class W5S18ReplayOwnerStoreTests(unittest.TestCase):
         with self.assertRaises(ReplayOwnerStoreError):
             self._state()
         with self._open() as store:
-            result = store.resolve_operation(SCOPE_ID, "idempotency-s18-2")
+            result = store.resolve_operation(SCOPE_ID, "s18-b")
         self.assertEqual(result["status"], "RECOVERY_REQUIRED")
 
     def test_database_path_and_scope_identity_are_strict(self) -> None:
@@ -392,7 +392,7 @@ class W5S18ReplayOwnerStoreTests(unittest.TestCase):
         requests = []
         for index in range(16):
             request = copy.deepcopy(base)
-            request["idempotency_key"] = f"idempotency-s18-{index}"
+            request["idempotency_key"] = f"s18-{index}"
             request["transaction_id"] = f"transaction-s18-{index}"
             request["intent"] = {"effect_digest": f"effect-s18-{index}", "s17_preflight_sha256": "4" * 64}
             requests.append(request)

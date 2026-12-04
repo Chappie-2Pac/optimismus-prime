@@ -204,6 +204,32 @@ class W25SingleCardTests(unittest.TestCase):
             finally:
                 cp.close()
 
+    def test_event_chain_and_transaction_journal_are_append_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w25-event-chain-") as root:
+            cp = self.open_cp(root)
+            try:
+                snapshot = cp.run_p0(self.spec)
+                self.assertTrue(cp.verify_event_chain(self.spec["run_id"]))
+                self.assertEqual(len(snapshot["commit_markers"]), len(snapshot["transactions"]))
+                self.assertTrue(all(item["state"] == "COMMITTED" for item in snapshot["transactions"]))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    cp.conn.execute(
+                        "UPDATE events SET payload_json=? WHERE event_id=?",
+                        ("{}", snapshot["events"][0]["event_id"]),
+                    )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    cp.conn.execute("DELETE FROM events WHERE event_id=?", (snapshot["events"][0]["event_id"],))
+                transaction_id = snapshot["transactions"][0]["transaction_id"]
+                for field, value in (("state", "TAMPERED"), ("transaction_hash", "0" * 64), ("committed_at", "tampered")):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        cp.conn.execute(
+                            f"UPDATE transactions SET {field}=? WHERE transaction_id=?",
+                            (value, transaction_id),
+                        )
+                    cp.conn.rollback()
+            finally:
+                cp.close()
+
     def test_replay_rejects_canonical_state_drift_after_last_marker(self) -> None:
         with tempfile.TemporaryDirectory(prefix="w25-marker-drift-") as root:
             cp = self.open_cp(root)

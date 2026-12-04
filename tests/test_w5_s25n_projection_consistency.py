@@ -470,9 +470,9 @@ class W5S25NProjectionConsistencyTests(unittest.TestCase):
         canonical["canonicalization"] = "RFC8785-JCS-v1"
         canonical["projection_set_digest"] = projection_set_digest(canonical)
         path = self._fresh()
-        path["artifacts"]["items"][0]["filename"] = "file:///tmp/fixture/a.whl"
+        path["artifacts"]["items"][0]["filename"] = "file:///home/tuxedo/a.whl"
         uri = self._fresh()
-        uri["artifacts"]["items"][0]["filename"] = "  file:/tmp/fixture/a.whl"
+        uri["artifacts"]["items"][0]["filename"] = "  file:/home/tuxedo/a.whl"
         unc = self._fresh()
         unc["artifacts"]["items"][0]["filename"] = "\\\\server\\share\\a.whl"
         floating = self._fresh()

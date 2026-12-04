@@ -20,7 +20,7 @@ from modules.w5_dispatch_bridge_s0.prime_queue_writer import (  # noqa: E402
     PrimeQueueWriterError,
 )
 from mcp import prime_writes  # noqa: E402
-from support.prime_fixture import make_project  # noqa: E402
+from support.prime_mcp_fixture import make_project  # noqa: E402
 
 
 class MutableClock:

@@ -162,8 +162,8 @@ prime_resolve_workloop_dir() {
   loop_arg="$2"
   loop_root="${3:-${project_root}/runtime/workloops}"
 
-  if [ "${loop_arg}" = "latest" ] || [ "${loop_arg}" = "latest-chappie-until" ]; then
-    prime_canonical_path "${loop_root}/latest-chappie-until"
+  if [ "${loop_arg}" = "latest" ]; then
+    prime_canonical_path "${loop_root}/latest"
   elif [ "${loop_arg#latest-}" != "${loop_arg}" ]; then
     prime_canonical_path "${loop_root}/${loop_arg}"
   else
